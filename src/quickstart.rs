@@ -1,0 +1,639 @@
+//! `latens quickstart` (v0.9.4, all networks since v0.9.5): a double-click experience for
+//! people who know nothing about Tor, I2P or Yggdrasil.
+//!
+//! Portable folder layout (everything relative to the `latens` binary):
+//!   network/genesis.json   the network to join (public)
+//!   network/peers.txt      onion address(es) of the host node(s), one per line (public)
+//!   host-secrets/          ONLY on the host's machine: validator key, treasury wallet,
+//!                          onion service keys. Never give this folder away.
+//!   latens-data/          created on first run: your wallet key, chain cache, tor state
+//!   tor/ or tor-<arch>/    the official Tor Expert Bundle (started automatically)
+//!   i2p/                   i2pd, the I2P router (started automatically, v0.9.5)
+//!   yggdrasil/             yggstack, userspace Yggdrasil (started automatically, v0.9.5)
+//!
+//!   latens quickstart            join: opens the wallet app in your browser (ui.rs: balance,
+//!                                 send, receive, live network status). `--text` = old text menu,
+//!                                 `--no-browser` = print the link instead of opening it
+//!   latens quickstart host       run the network's validator, reachable over Tor (onion
+//!                                 service), I2P (server tunnel) and Yggdrasil
+//!   latens quickstart new-network   create a fresh network (genesis + host-secrets)
+//!
+//! Each wallet action runs `latens wallet ...` as a child process over the overlay tiers
+//! that have reached a host node (I2P, Tor; the wallet never starts Yggdrasil, which is
+//! encrypted but not anonymous). Never over clearnet.
+
+use crate::managed_net::{self as mn, I2pOptions, YggOptions};
+use crate::managed_tor::{self, strip_verbatim, Bridges, Options};
+use crate::transport::{PeerAddr, Tier};
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn base_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .map(strip_verbatim)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn me() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("latens"))
+}
+
+fn prompt(q: &str) -> String {
+    print!("{q}");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    let _ = io::stdin().lock().read_line(&mut s);
+    s.trim().to_string()
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("\n{msg}");
+    mn::kill_all();
+    prompt("\nPress Enter to close.");
+    std::process::exit(1)
+}
+
+/// Runs a short child process and returns its output. A passphrase (if any) goes in through the child's
+/// standard input, never on the command line or in an environment variable.
+fn output_with_pass(mut c: Command, pass: Option<&str>) -> Option<std::process::Output> {
+    match pass {
+        Some(p) => {
+            c.env("LATENS_PASSPHRASE_STDIN", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = c.spawn().ok()?;
+            if let Some(mut si) = child.stdin.take() {
+                let _ = writeln!(si, "{p}");
+            }
+            child.wait_with_output().ok()
+        }
+        None => c.output().ok(),
+    }
+}
+
+/// Asks for the passphrase when the wallet file is protected. A plain wallet file in the user's own data
+/// folder is offered protection (the host's treasury wallet is left alone: other host tools read it).
+fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
+    let text = std::fs::read_to_string(key).unwrap_or_default();
+    if crate::keystore::is_encrypted(&text) {
+        return match crate::keystore::prompt_existing(&text, &key.display().to_string()) {
+            Ok(p) => Some(p),
+            Err(e) => fail(&e),
+        };
+    }
+    if host_machine {
+        return None;
+    }
+    println!("\nYour wallet key file is NOT protected: anyone who copies it can spend your coins.\nOnly you hold your key and any passphrase. Nobody, including the Latens team, can recover them. If you lose them, the coins are gone.");
+    if prompt("Add a passphrase now? (recommended) [Y/n] ").to_lowercase().starts_with('n') {
+        return None;
+    }
+    match crate::keystore::prompt_new_passphrase() {
+        Ok(p) => match crate::keystore::protect_file(key, &p) {
+            Ok(backup) => {
+                println!(
+                    "\nDone. Your wallet file now needs your passphrase.\nThe plain, unprotected original was kept as:\n  {}\nWrite your passphrase down offline, check that it opens, then delete that backup file yourself.\n",
+                    backup.display()
+                );
+                Some(p)
+            }
+            Err(e) => {
+                println!("Could not protect the wallet ({e}). Nothing was changed.");
+                None
+            }
+        },
+        Err(e) => {
+            println!("{e} Continuing without a passphrase.");
+            None
+        }
+    }
+}
+
+fn read_peers(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+fn bridges_arg(args: &[String]) -> Bridges {
+    match args.iter().position(|a| a == "--tor-bridges").and_then(|i| args.get(i + 1)).map(String::as_str) {
+        Some("snowflake") => Bridges::Snowflake,
+        _ => Bridges::None,
+    }
+}
+
+/// Custom bridges: latens-data/bridges.txt or network/bridges.txt (one `Bridge` line each,
+/// as given by https://bridges.torproject.org).
+fn bridge_lines() -> Vec<String> {
+    let base = base_dir();
+    for p in [base.join("latens-data").join("bridges.txt"), base.join("network").join("bridges.txt")] {
+        let l = read_peers(&p);
+        if !l.is_empty() {
+            println!("[tor] using {} bridge line(s) from {}", l.len(), p.display());
+            return l;
+        }
+    }
+    Vec::new()
+}
+
+/// Testing: always start our own i2pd / yggstack (LATENS_BUNDLED_TOR does the same for Tor).
+fn forced_bundled() -> bool {
+    std::env::var_os("LATENS_BUNDLED_NETS").is_some()
+}
+
+/// Uses a running Tor if there is one, else starts the bundled one.
+fn tor_for(data: &Path, role: &str, onion: Option<(SocketAddr, PathBuf)>, bridges: Bridges) -> Result<(SocketAddr, Option<String>), String> {
+    if onion.is_none() && std::env::var_os("LATENS_BUNDLED_TOR").is_none() {
+        if let Some(a) = managed_tor::running_tor() {
+            println!("[tor] using the Tor already running at {a}");
+            return Ok((a, None));
+        }
+    }
+    let Some(bin) = managed_tor::bundled_tor() else {
+        return Err("Tor was not found (this package should contain a `tor` folder next to the program)".into());
+    };
+    println!("[tor] starting the bundled Tor (first start can take a minute)...");
+    let o = Options {
+        data_dir: data.join(format!("tor-{role}")),
+        onion_target: onion.as_ref().map(|o| o.0),
+        onion_dir: onion.map(|o| o.1),
+        bridges,
+        bridge_lines: bridge_lines(),
+        timeout: Duration::from_secs(300),
+    };
+    managed_tor::start_with_fallback(&bin, o).map(|t| t.detach()).map_err(|e| format!("could not connect to Tor: {e}"))
+}
+
+/// For networks whose firewall blocks the I2P reseed servers: a reseed bundle
+/// (i2pseeds.su3 from any reseed server) at latens-data/i2p-reseed.su3 or network/.
+fn reseed_file() -> Option<PathBuf> {
+    let base = base_dir();
+    [base.join("latens-data").join("i2p-reseed.su3"), base.join("network").join("i2p-reseed.su3")].into_iter().find(|p| p.is_file())
+}
+
+/// I2P: reuse another Latens's router (wallet on the host's computer), else start ours.
+fn i2p_for(data: &Path, role: &str, server: Option<(SocketAddr, PathBuf)>) -> Result<mn::Started, String> {
+    if server.is_none() && !forced_bundled() {
+        if let Some(a) = mn::running(mn::MANAGED_I2P_PORT) {
+            println!("[i2p] using the I2P router already running at {a}");
+            return Ok(mn::Started { socks: a, address: None });
+        }
+    }
+    let bin = mn::bundled_i2pd().ok_or("not included in this package")?;
+    let o = I2pOptions {
+        data_dir: data.join(format!("i2p-{role}")),
+        server_target: server.as_ref().map(|s| s.0),
+        keys_file: server.map(|s| s.1),
+        reseed_file: reseed_file(),
+    };
+    mn::start_i2p(&bin, &o).map_err(|e| e.to_string())
+}
+
+fn ygg_for(data: &Path, role: &str, netdir: &Path, server: Option<(SocketAddr, PathBuf)>) -> Result<mn::Started, String> {
+    if server.is_none() && !forced_bundled() {
+        if let Some(a) = mn::running(mn::MANAGED_YGG_PORT) {
+            println!("[yggdrasil] using the Yggdrasil node already running at {a}");
+            return Ok(mn::Started { socks: a, address: None });
+        }
+    }
+    let bin = mn::bundled_yggstack().ok_or("not included in this package")?;
+    let o = YggOptions {
+        data_dir: data.join(format!("ygg-{role}")),
+        config: server.as_ref().map(|s| s.1.clone()).unwrap_or_else(|| data.join("yggdrasil.json")),
+        peers: mn::ygg_peers(netdir),
+        server_target: server.map(|s| s.0),
+    };
+    mn::start_ygg(&bin, &o).map_err(|e| e.to_string())
+}
+
+/// One overlay network as quickstart sees it.
+#[derive(Clone)]
+struct Net {
+    tier: Tier,
+    socks: Option<SocketAddr>,
+    /// Why it isn't available (when `socks` is None).
+    why: String,
+    /// 0 = still connecting, 1 = reached a host node, 2 = gave up / not used.
+    state: Arc<AtomicU8>,
+}
+
+impl Net {
+    fn new(tier: Tier, r: Result<SocketAddr, String>) -> Net {
+        match r {
+            Ok(a) => Net { tier, socks: Some(a), why: String::new(), state: Arc::new(AtomicU8::new(0)) },
+            Err(e) => {
+                println!("[{}] not available: {e}", tier.name());
+                Net { tier, socks: None, why: e, state: Arc::new(AtomicU8::new(2)) }
+            }
+        }
+    }
+}
+
+fn label(t: Tier) -> &'static str {
+    match t {
+        Tier::I2p => "I2P",
+        Tier::Yggdrasil => "Yggdrasil",
+        Tier::Tor => "Tor",
+    }
+}
+
+/// `--transports ... --i2p-socks ... --yggdrasil-socks ... --tor-socks ...` for the nets in `use_`.
+pub fn transport_args(use_: &[(Tier, SocketAddr)]) -> Vec<String> {
+    let mut a = vec!["--transports".to_string(), use_.iter().map(|(t, _)| t.name()).collect::<Vec<_>>().join(",")];
+    for (t, s) in use_ {
+        let f = match t {
+            Tier::I2p => "--i2p-socks",
+            Tier::Yggdrasil => "--yggdrasil-socks",
+            Tier::Tor => "--tor-socks",
+        };
+        a.push(f.into());
+        a.push(s.to_string());
+    }
+    a
+}
+
+/// Our addresses first, then the other host nodes already listed (no duplicates).
+pub fn merge_peers(ours: &[String], existing: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = ours.to_vec();
+    for p in existing {
+        if !v.contains(p) {
+            v.push(p.clone());
+        }
+    }
+    v
+}
+
+fn peers_of(peers: &[String], t: Tier) -> Vec<String> {
+    peers.iter().filter(|p| PeerAddr::parse(p).map(|a| a.tier()) == Some(t)).cloned().collect()
+}
+
+pub fn run(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("host") => host(args),
+        Some("new-network") => {
+            new_network(&base_dir());
+        }
+        _ => join(args),
+    }
+}
+
+fn new_network(base: &Path) -> bool {
+    let secrets = base.join("host-secrets");
+    if secrets.join("validator-0.key").exists() {
+        println!("A network already exists here (host-secrets/). Delete host-secrets/ and network/ to start over.");
+        return false;
+    }
+    let st = Command::new(me())
+        .args(["dev-init", "--dir"])
+        .arg(&secrets)
+        .args(["--validators", "1", "--slot-secs", "30"])
+        .status();
+    if !matches!(st, Ok(s) if s.success()) {
+        fail("Creating the network failed.");
+    }
+    std::fs::create_dir_all(base.join("network")).ok();
+    std::fs::copy(secrets.join("genesis.json"), base.join("network").join("genesis.json")).expect("copy genesis");
+    let _ = std::fs::write(base.join("network").join("peers.txt"), "# host onion address is added on first `quickstart host`\n");
+    for f in ["alice.wallet", "bob.wallet"] {
+        let _ = std::fs::remove_file(secrets.join(f));
+    }
+    println!("New network created. network/ is public (give it to friends); host-secrets/ is yours only.");
+    true
+}
+
+fn host(args: &[String]) {
+    let base = base_dir();
+    let secrets = base.join("host-secrets");
+    let netdir = base.join("network");
+    let data = base.join("latens-data");
+    std::fs::create_dir_all(&data).ok();
+    if !secrets.join("validator-0.key").exists() {
+        println!("This folder has no network to host yet.");
+        if prompt("Create a new network now? [y/N] ").to_lowercase().starts_with('y') {
+            new_network(&base);
+        } else {
+            fail("Nothing to host.");
+        }
+    }
+    mn::install_exit_handler();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(19735);
+    let listen: SocketAddr = ([127, 0, 0, 1], port).into();
+    // I2P and Yggdrasil first (they start in a second and connect in the background), then
+    // Tor (waits until bootstrapped).
+    println!("[i2p] starting the bundled I2P router...");
+    let i2p = i2p_for(&data, "host", Some((listen, secrets.join("i2p-host.dat"))));
+    println!("[yggdrasil] starting the bundled Yggdrasil node...");
+    let ygg = ygg_for(&data, "host", &netdir, Some((listen, secrets.join("yggdrasil.json"))));
+    let tor = tor_for(&data, "host", Some((listen, secrets.join("onion"))), bridges_arg(args));
+    let mut ours = Vec::new();
+    let mut use_ = Vec::new();
+    let mut lines = Vec::new();
+    for (tier, r) in [(Tier::I2p, i2p), (Tier::Yggdrasil, ygg), (Tier::Tor, tor.map(|(s, o)| mn::Started { socks: s, address: o }))] {
+        match r {
+            Ok(st) => {
+                use_.push((tier, st.socks));
+                match st.address {
+                    Some(a) => {
+                        lines.push(format!("  {:<10} {a}", label(tier)));
+                        ours.push(a);
+                    }
+                    None => lines.push(format!("  {:<10} (no address created)", label(tier))),
+                }
+            }
+            Err(e) => lines.push(format!("  {:<10} not available: {e}", label(tier))),
+        }
+    }
+    if ours.is_empty() {
+        fail("None of Tor, I2P or Yggdrasil could be started, so friends could not reach this node.");
+    }
+    let peers_path = netdir.join("peers.txt");
+    let old = read_peers(&peers_path);
+    let peers = merge_peers(&ours, &old);
+    if peers != old {
+        let body = format!("# Latens host node(s): Tor (.onion), I2P (.b32.i2p) and Yggdrasil ([200::/7]) addresses\n{}\n", peers.join("\n"));
+        let _ = std::fs::write(&peers_path, body);
+    }
+    println!(
+        "\n=== Hosting the Latens network ===\n\
+         Network addresses:\n{}\n\
+         Friends need the `network` folder from this package (genesis.json + peers.txt).\n\
+         If an address above is new, send friends the updated network/peers.txt.\n\
+         The I2P address can take a few minutes to become reachable after a start.\n\
+         Keep this window open: the network runs only while this node runs.\n\
+         Your coins are in host-secrets/treasury.wallet; run Start Latens to send some.\n",
+        lines.join("\n")
+    );
+    let mut cmd = Command::new(me());
+    cmd.arg("node")
+        .arg("--genesis")
+        .arg(netdir.join("genesis.json"))
+        .arg("--validator-key")
+        .arg(secrets.join("validator-0.key"))
+        .args(transport_args(&use_))
+        .args(["--listen", &listen.to_string()])
+        .arg("--data-dir")
+        .arg(data.join("node"));
+    for p in peers.iter().filter(|p| !ours.contains(p)) {
+        cmd.args(["--bootstrap", p]);
+    }
+    let st = mn::run_tied(&mut cmd);
+    fail(&format!("The node stopped ({st:?})."));
+}
+
+/// Keeps trying the host nodes of one network until one answers (or time runs out).
+fn probe_in_background(net: &Net, peers: Vec<String>) {
+    let Some(socks) = net.socks else { return };
+    let state = net.state.clone();
+    if peers.is_empty() {
+        state.store(2, Ordering::SeqCst);
+        return;
+    }
+    let (per_try, total) = match net.tier {
+        Tier::I2p => (Duration::from_secs(60), Duration::from_secs(15 * 60)),
+        Tier::Yggdrasil => (Duration::from_secs(20), Duration::from_secs(5 * 60)),
+        Tier::Tor => (Duration::from_secs(90), Duration::from_secs(8 * 60)),
+    };
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        while t.elapsed() < total {
+            for p in &peers {
+                if let Some((h, port)) = p.rsplit_once(':') {
+                    if managed_tor::socks5_probe(socks, h, port.parse().unwrap_or(9735), per_try) {
+                        state.store(1, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        state.store(2, Ordering::SeqCst);
+    });
+}
+
+fn status_text(n: &Net, has_peers: bool) -> String {
+    match (n.socks, n.state.load(Ordering::SeqCst)) {
+        (None, _) => format!("not available ({})", n.why),
+        (Some(_), 1) => "connected".into(),
+        (Some(_), 0) => "still connecting...".into(),
+        (Some(_), _) if !has_peers => "running (the host has no address on this network)".into(),
+        (Some(_), _) => "running, but no host node answered".into(),
+    }
+}
+
+fn status_line(n: &Net, has_peers: bool) -> String {
+    format!("  {:<10} {}", label(n.tier), status_text(n, has_peers))
+}
+
+/// `latens wallet --key K --genesis G --cache C <transport flags> --peer ... <extra>`:
+/// uses the networks that reached a host node; if none has yet, all that are running.
+fn wallet_command(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], extra: &[String]) -> Command {
+    let mut use_: Vec<(Tier, SocketAddr)> =
+        nets.iter().filter(|n| n.state.load(Ordering::SeqCst) == 1).filter_map(|n| n.socks.map(|s| (n.tier, s))).collect();
+    if use_.is_empty() {
+        use_ = nets.iter().filter_map(|n| n.socks.map(|s| (n.tier, s))).collect();
+    }
+    let mut c = Command::new(me());
+    c.args(["wallet", "--key"]).arg(key).arg("--genesis").arg(genesis).arg("--cache").arg(data.join("wallet.chain"));
+    c.args(transport_args(&use_));
+    // Only the host addresses on the networks in use (no "ignoring peer" noise).
+    for p in peers.iter().filter(|p| PeerAddr::parse(p).is_some_and(|a| use_.iter().any(|(t, _)| *t == a.tier()))) {
+        c.args(["--peer", p]);
+    }
+    c.args(extra);
+    c
+}
+
+/// The wallet app (ui.rs): opens in the browser, runs until the user quits.
+fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], addr: String, host_machine: bool, args: &[String], pass: &Option<String>) {
+    let mut tb = [0u8; 16];
+    getrandom::getrandom(&mut tb).expect("os randomness");
+    let (nets_w, key_w, genesis_w, data_w, peers_w) =
+        (nets.to_vec(), key.to_path_buf(), genesis.to_path_buf(), data.to_path_buf(), peers.to_vec());
+    let (nets_s, peers_s) = (nets.to_vec(), peers.to_vec());
+    let mut vk_cmd = Command::new(me());
+    vk_cmd.args(["view-key", "--key"]).arg(key);
+    let view_key = output_with_pass(vk_cmd, pass.as_deref())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let pass_w = pass.clone();
+    let cfg = crate::ui::Config {
+        token: hex::encode(tb),
+        address: addr,
+        view_key,
+        host_machine,
+        wallet: Box::new(move |extra: &[String]| {
+            let mut c = wallet_command(&nets_w, &key_w, &genesis_w, &data_w, &peers_w, extra);
+            match mn::run_tied_output_stdin(&mut c, pass_w.as_deref()) {
+                Ok(o) => (
+                    o.status.success(),
+                    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+                ),
+                Err(e) => (false, format!("error: could not start the wallet: {e}")),
+            }
+        }),
+        networks: Box::new(move || {
+            nets_s
+                .iter()
+                .map(|n| crate::ui::NetStatus {
+                    name: label(n.tier).to_string(),
+                    text: status_text(n, !peers_of(&peers_s, n.tier).is_empty()),
+                    state: if n.socks.is_none() { 2 } else { n.state.load(Ordering::SeqCst).min(2) },
+                })
+                .collect()
+        }),
+        on_quit: Box::new(|| {
+            mn::kill_all();
+            std::process::exit(0)
+        }),
+        open_browser: !args.iter().any(|a| a == "--no-browser") && std::env::var_os("LATENS_NO_BROWSER").is_none(),
+    };
+    if let Err(e) = crate::ui::run(cfg) {
+        eprintln!("could not start the wallet app ({e}); use `latens quickstart --text` for the text menu");
+    }
+}
+
+fn join(args: &[String]) {
+    let base = base_dir();
+    let netdir = base.join("network");
+    let data = base.join("latens-data");
+    std::fs::create_dir_all(&data).ok();
+    println!("=== Latens (experimental test network, coins have no value) ===\n");
+    let genesis = netdir.join("genesis.json");
+    if !genesis.exists() {
+        fail("network/genesis.json is missing. Ask whoever invited you for their `network` folder and put it next to this program.");
+    }
+    let peers = read_peers(&netdir.join("peers.txt"));
+    if peers.is_empty() {
+        fail("network/peers.txt has no node addresses yet. The host must run \"Host Network\" once, then share the `network` folder.");
+    }
+    // Wallet key: the host's treasury on the host machine, otherwise our own.
+    let host_key = base.join("host-secrets").join("treasury.wallet");
+    let host_key_exists = host_key.exists();
+    let key = if host_key_exists {
+        println!("(host machine: using the network treasury wallet)");
+        host_key
+    } else {
+        let k = data.join("my.wallet");
+        if !k.exists() {
+            let ok = Command::new(me()).args(["keygen", "wallet", "--out"]).arg(&k).stdout(std::process::Stdio::null()).status();
+            if !matches!(ok, Ok(s) if s.success()) {
+                fail("Could not create a wallet.");
+            }
+            println!("Created your wallet: latens-data/my.wallet (back it up; it holds your coins).");
+        }
+        k
+    };
+    let pass = unlock_or_protect(&key, host_key_exists);
+    let mut addr_cmd = Command::new(me());
+    addr_cmd.args(["address", "--key"]).arg(&key);
+    let addr = output_with_pass(addr_cmd, pass.as_deref())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    mn::install_exit_handler();
+    println!("[i2p] starting the bundled I2P router...");
+    let i2p = Net::new(Tier::I2p, i2p_for(&data, "wallet", None).map(|s| s.socks));
+    // The wallet never starts Yggdrasil: it is encrypted but not anonymous (hosts would see a
+    // stable address tied to this wallet, and direct Yggdrasil peers its real IP). Hosts and
+    // validators still use it node-to-node.
+    let tor = Net::new(Tier::Tor, tor_for(&data, "wallet", None, bridges_arg(args)).map(|t| t.0));
+    let nets = [i2p, tor];
+    if nets.iter().all(|n| n.socks.is_none()) {
+        fail("Neither Tor nor I2P could be started.");
+    }
+    for n in &nets {
+        probe_in_background(n, peers_of(&peers, n.tier));
+    }
+    // Default: the wallet app in the browser (it shows the connection live, so there is no
+    // need to wait here). `--text` keeps the old text menu below.
+    if !args.iter().any(|a| a == "--text") {
+        app(&nets, &key, &genesis, &data, &peers, addr, host_key_exists, args, &pass);
+        mn::kill_all();
+        return;
+    }
+    // Wait until one network reaches a host node (a freshly started host can take a minute
+    // or two on Tor, a few minutes on I2P).
+    print!("Reaching the network over I2P and Tor");
+    let _ = io::stdout().flush();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(6 * 60) {
+        let st: Vec<u8> = nets.iter().map(|n| n.state.load(Ordering::SeqCst)).collect();
+        if st.contains(&1) || st.iter().all(|s| *s == 2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        print!(".");
+        let _ = io::stdout().flush();
+    }
+    let any = nets.iter().any(|n| n.state.load(Ordering::SeqCst) == 1);
+    println!(
+        "{}",
+        if any { " connected." } else { " no host node answered yet (is the host's \"Host Network\" window open?). You can still try." }
+    );
+    let show_status = || {
+        println!("Networks:");
+        for n in &nets {
+            println!("{}", status_line(n, !peers_of(&peers, n.tier).is_empty()));
+        }
+    };
+    show_status();
+    let wallet = |extra: &[&str]| {
+        let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+        let mut c = wallet_command(&nets, &key, &genesis, &data, &peers, &extra);
+        if let Some(p) = pass.as_deref() {
+            match mn::run_tied_output_stdin(&mut c, Some(p)) {
+                Ok(o) => {
+                    print!("{}", String::from_utf8_lossy(&o.stdout));
+                    eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                }
+                Err(e) => println!("error: could not start the wallet: {e}"),
+            }
+        } else {
+            let _ = mn::run_tied(&mut c);
+        }
+    };
+    println!("\nYour address (give this to people who send you coins):\n{addr}\n");
+    loop {
+        println!("\n[1] Check balance   [2] Send coins   [3] Show my address   [4] Network status   [q] Quit");
+        match prompt("> ").as_str() {
+            "1" => {
+                println!("Syncing (the first time takes a minute)...");
+                wallet(&["balance"]);
+            }
+            "2" => {
+                let to = prompt("Recipient address: ");
+                let amount = prompt("Amount (LTNS): ");
+                let mut fee = prompt("Fee (LTNS) [0.1]: ");
+                if fee.is_empty() {
+                    fee = "0.1".into();
+                }
+                if to.is_empty() || amount.is_empty() {
+                    continue;
+                }
+                let short = if to.len() > 20 { format!("{}...{}", &to[..8], &to[to.len() - 8..]) } else { to.clone() };
+                if !prompt(&format!("Send {amount} LTNS to {short} (fee {fee})? This cannot be undone. [y/N] ")).to_lowercase().starts_with('y') {
+                    println!("Cancelled.");
+                    continue;
+                }
+                wallet(&["send", "--to", &to, "--amount", &amount, "--fee", &fee]);
+            }
+            "3" => println!("{addr}"),
+            "4" => show_status(),
+            "q" | "Q" | "quit" | "exit" => break,
+            _ => {}
+        }
+    }
+    mn::kill_all();
+}

@@ -1,0 +1,28 @@
+# build output
+target/
+# secrets and wallets: never commit
+*.key
+*.wallet
+*.plain-backup
+*.pem
+host-secrets/
+latens-data/
+network-secrets/
+signed_slot
+yggdrasil.json
+i2p-host.dat
+.env
+swap.env
+# practice and launch-day folders
+genesis-PRACTICE*/
+genesis-MAINNET*/
+devnet/
+# private notes, backups, results, packages
+_backup*/
+PROGRESS.md
+test-results.txt
+*.bak*
+*.tar.gz
+*.zip
+.DS_Store
+__pycache__/

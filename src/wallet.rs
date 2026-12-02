@@ -1,0 +1,468 @@
+//! Wallet layer: keys, addresses, encrypted note delivery, scanning, and sending.
+//!
+//! Key roles
+//!   * spending key `nk`   : spend notes (computes nullifiers). Never leaves the wallet.
+//!   * viewing key         : decrypts incoming memos => sees amounts you RECEIVE.
+//!                           Cannot spend, and cannot tell which notes were later spent.
+//!                           Safe to hand to an auditor or run on a watch-only device.
+//!   * address             : (owner tag, X25519 public key). Share freely; it never
+//!                           appears on-chain.
+//!
+//! Delivery: the sender encrypts (value, blind) to the recipient with an ephemeral
+//! X25519 key + ChaCha20-Poly1305. Every output carries a memo of identical length,
+//! and recipients find theirs by trial decryption, so the chain learns nothing about
+//! who was paid. The recipient re-derives the note and checks it against the on-chain
+//! commitment, so a malicious sender can't hand over a note that doesn't exist.
+//!
+//! Wallets scan blocks LOCALLY. Never ask a node "what's my balance / Merkle path":
+//! that would tell the node which notes are yours.
+
+use crate::chain::{build_transfer, Block, Blockchain, Hash, MerkleTree, SpendError, ZKTransaction};
+use crate::zk::{fr_from_bytes, fr_to_bytes, owner_of, random_fr, Fr, Note, ProofSystem, N_OUT};
+use rand::{CryptoRng, RngCore};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Key, Nonce,
+};
+use std::collections::HashSet;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+/// Payment ID (invoice reference): 16 bytes inside the ENCRYPTED memo. All zeros = none.
+/// Only the sender and the recipient (or the recipient's viewing key) can read it; the chain
+/// sees the same fixed-length ciphertext for every payment.
+pub const PAYMENT_ID_LEN: usize = 16;
+pub type PaymentId = [u8; PAYMENT_ID_LEN];
+pub const NO_PAYMENT_ID: PaymentId = [0u8; PAYMENT_ID_LEN];
+
+pub const MEMO_PLAINTEXT_LEN: usize = 8 + 32 + PAYMENT_ID_LEN; // value (u64 LE) + blind + payment id
+pub const MEMO_LEN: usize = 32 + MEMO_PLAINTEXT_LEN + 16; // ephemeral pk + ciphertext + tag
+
+/// Words the wallet command line uses as actions: refused as payment IDs so a flag value can
+/// never be mistaken for an action.
+const RESERVED_IDS: [&str; 6] = ["balance", "send", "claim", "received", "receipt", "verify-receipt"];
+
+fn is_id_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'
+}
+
+/// "trade-5" (1..=16 letters, digits, `.` `_` `-`) or exactly 32 hex characters.
+pub fn parse_payment_id(s: &str) -> Option<PaymentId> {
+    let s = s.trim();
+    let mut id = NO_PAYMENT_ID;
+    if s.len() == 2 * PAYMENT_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        id.copy_from_slice(&hex::decode(s).ok()?);
+    } else if !s.is_empty() && s.len() <= PAYMENT_ID_LEN && s.bytes().all(is_id_char) && !RESERVED_IDS.contains(&s) {
+        id[..s.len()].copy_from_slice(s.as_bytes());
+    } else {
+        return None;
+    }
+    (id != NO_PAYMENT_ID).then_some(id)
+}
+
+/// Text when the ID is plain text ("trade-5"), 32 hex characters otherwise, "" for none.
+pub fn format_payment_id(id: &PaymentId) -> String {
+    if *id == NO_PAYMENT_ID {
+        return String::new();
+    }
+    let end = id.iter().position(|b| *b == 0).unwrap_or(PAYMENT_ID_LEN);
+    if end > 0 && id[end..].iter().all(|b| *b == 0) && id[..end].iter().all(|b| is_id_char(*b)) {
+        String::from_utf8_lossy(&id[..end]).into_owned()
+    } else {
+        hex::encode(id)
+    }
+}
+
+// ------------------------------------------------------------
+// Encrypted memos
+// ------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Address {
+    pub owner: Fr,
+    pub enc_pk: [u8; 32],
+}
+
+impl Address {
+    /// 128 hex chars: owner tag (32 bytes) || X25519 encryption key (32 bytes).
+    pub fn to_hex(&self) -> String {
+        let mut b = [0u8; 64];
+        b[..32].copy_from_slice(&fr_to_bytes(&self.owner));
+        b[32..].copy_from_slice(&self.enc_pk);
+        hex::encode(b)
+    }
+
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let b = hex::decode(s.trim()).ok()?;
+        if b.len() != 64 {
+            return None;
+        }
+        let owner = fr_from_bytes(b[..32].try_into().ok()?)?;
+        Some(Self { owner, enc_pk: b[32..].try_into().ok()? })
+    }
+}
+
+fn memo_key(shared: &[u8; 32], epk: &[u8; 32], recipient_pk: &[u8; 32]) -> [u8; 32] {
+    let mut material = Vec::with_capacity(96);
+    material.extend_from_slice(shared);
+    material.extend_from_slice(epk);
+    material.extend_from_slice(recipient_pk);
+    blake3::derive_key("latens memo v1", &material)
+}
+
+/// The key is unique per ephemeral secret, so a fixed nonce is safe here.
+const ZERO_NONCE: [u8; 12] = [0u8; 12];
+
+pub fn encrypt_memo<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    to: &Address,
+    value: u64,
+    blind: &Fr,
+    payment_id: &PaymentId,
+) -> Vec<u8> {
+    let mut eb = [0u8; 32];
+    rng.fill_bytes(&mut eb);
+    let esk = StaticSecret::from(eb);
+    let epk = PublicKey::from(&esk).to_bytes();
+    let shared = esk.diffie_hellman(&PublicKey::from(to.enc_pk));
+    let key = memo_key(shared.as_bytes(), &epk, &to.enc_pk);
+
+    let mut pt = Vec::with_capacity(MEMO_PLAINTEXT_LEN);
+    pt.extend_from_slice(&value.to_le_bytes());
+    pt.extend_from_slice(&fr_to_bytes(blind));
+    pt.extend_from_slice(payment_id);
+
+    let ct = ChaCha20Poly1305::new(Key::from_slice(&key))
+        .encrypt(Nonce::from_slice(&ZERO_NONCE), pt.as_ref())
+        .expect("encryption cannot fail");
+
+    let mut out = Vec::with_capacity(MEMO_LEN);
+    out.extend_from_slice(&epk);
+    out.extend_from_slice(&ct);
+    debug_assert_eq!(out.len(), MEMO_LEN);
+    out
+}
+
+pub fn decrypt_memo(view: &StaticSecret, my_pk: &[u8; 32], memo: &[u8]) -> Option<(u64, Fr, PaymentId)> {
+    if memo.len() != MEMO_LEN {
+        return None;
+    }
+    let epk: [u8; 32] = memo[..32].try_into().ok()?;
+    let shared = view.diffie_hellman(&PublicKey::from(epk));
+    if !shared.was_contributory() {
+        return None;
+    }
+    let key = memo_key(shared.as_bytes(), &epk, my_pk);
+    let pt = ChaCha20Poly1305::new(Key::from_slice(&key))
+        .decrypt(Nonce::from_slice(&ZERO_NONCE), &memo[32..])
+        .ok()?;
+    if pt.len() != MEMO_PLAINTEXT_LEN {
+        return None;
+    }
+    let value = u64::from_le_bytes(pt[..8].try_into().ok()?);
+    let blind = fr_from_bytes(pt[8..40].try_into().ok()?)?;
+    let payment_id: PaymentId = pt[40..40 + PAYMENT_ID_LEN].try_into().ok()?;
+    Some((value, blind, payment_id))
+}
+
+// ------------------------------------------------------------
+// Keys
+// ------------------------------------------------------------
+#[derive(Clone)]
+pub struct Keys {
+    pub(crate) nk: Fr,
+    view: StaticSecret,
+}
+
+impl Keys {
+    pub fn generate<R: RngCore>(rng: &mut R) -> Self {
+        let mut vb = [0u8; 32];
+        rng.fill_bytes(&mut vb);
+        Self { nk: random_fr(rng), view: StaticSecret::from(vb) }
+    }
+
+    /// TESTS ONLY: keys derived from a public label. Never use for real funds.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub fn from_seed(label: &str) -> Self {
+        let seed = blake3::derive_key("latens test keys", label.as_bytes());
+        use rand::{rngs::StdRng, SeedableRng};
+        Self::generate(&mut StdRng::from_seed(seed))
+    }
+
+    /// Secret key file contents: nk (32 bytes) || X25519 view secret (32 bytes).
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut b = [0u8; 64];
+        b[..32].copy_from_slice(&fr_to_bytes(&self.nk));
+        b[32..].copy_from_slice(&self.view.to_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != 64 {
+            return None;
+        }
+        let nk = fr_from_bytes(b[..32].try_into().ok()?)?;
+        let vb: [u8; 32] = b[32..].try_into().ok()?;
+        Some(Self { nk, view: StaticSecret::from(vb) })
+    }
+
+    pub fn address(&self) -> Address {
+        Address { owner: owner_of(self.nk), enc_pk: PublicKey::from(&self.view).to_bytes() }
+    }
+
+    pub fn view_key(&self) -> ViewKey {
+        ViewKey { view: self.view.clone(), address: self.address() }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IncomingNote {
+    pub note: Note,
+    pub leaf_index: usize,
+    /// Reference the sender attached (all zeros when none, and for genesis / mint notes).
+    #[allow(dead_code)] // read by wallet front ends; `Wallet` itself only needs the note
+    pub payment_id: PaymentId,
+}
+
+/// One payment found by a viewing key, with where it sits on the chain.
+#[derive(Clone, Copy, Debug)]
+pub struct Received {
+    pub note: Note,
+    pub block_number: u64,
+    pub tx_index: usize,
+    pub output: usize,
+    pub tx_id: Hash,
+    pub payment_id: PaymentId,
+    /// The nullifiers of the transaction that carried it (used to tell change from payments).
+    pub tx_nullifiers: [Hash; 2],
+}
+
+const VIEW_KEY_PREFIX: &str = "latens-view1:";
+
+/// Watch-only capability: sees incoming payments (amounts included), can't spend.
+#[derive(Clone)]
+pub struct ViewKey {
+    view: StaticSecret,
+    address: Address,
+}
+
+impl ViewKey {
+    /// Shareable text form: `latens-view1:` + hex(view secret || owner tag). It lets whoever
+    /// holds it SEE every payment ever received by this wallet. It cannot spend, and it cannot
+    /// be revoked once shared.
+    pub fn to_text(&self) -> String {
+        let mut b = [0u8; 64];
+        b[..32].copy_from_slice(&self.view.to_bytes());
+        b[32..].copy_from_slice(&fr_to_bytes(&self.address.owner));
+        format!("{VIEW_KEY_PREFIX}{}", hex::encode(b))
+    }
+
+    pub fn from_text(s: &str) -> Option<Self> {
+        let h = s.trim().strip_prefix(VIEW_KEY_PREFIX)?;
+        let b = hex::decode(h).ok()?;
+        if b.len() != 64 {
+            return None;
+        }
+        let vb: [u8; 32] = b[..32].try_into().ok()?;
+        let owner = fr_from_bytes(b[32..].try_into().ok()?)?;
+        let view = StaticSecret::from(vb);
+        let enc_pk = PublicKey::from(&view).to_bytes();
+        Some(Self { view, address: Address { owner, enc_pk } })
+    }
+
+    /// Outputs of one tx that belong to this key: (output index, note, payment id).
+    fn open_outputs(&self, tx: &ZKTransaction) -> Vec<(usize, Note, PaymentId)> {
+        let mut found = Vec::new();
+        let Some(nf0) = fr_from_bytes(&tx.nullifiers[0]) else {
+            return found;
+        };
+        for j in 0..N_OUT {
+            let Some((value, blind, payment_id)) =
+                decrypt_memo(&self.view, &self.address.enc_pk, &tx.memos[j])
+            else {
+                continue;
+            };
+            let note = Note::output(value, self.address.owner, blind, nf0, j);
+            // Reject notes that don't match the chain (malicious or buggy sender).
+            if fr_to_bytes(&note.commitment()) == tx.output_commitments[j] {
+                found.push((j, note, payment_id));
+            }
+        }
+        found
+    }
+
+    pub fn scan_tx(&self, tx: &ZKTransaction, first_leaf: usize) -> Vec<IncomingNote> {
+        self.open_outputs(tx)
+            .into_iter()
+            .map(|(j, note, payment_id)| IncomingNote { note, leaf_index: first_leaf + j, payment_id })
+            .collect()
+    }
+
+    /// Every shielded payment to this key in `blocks` (the blocks AFTER genesis, in order),
+    /// with its block number, position and payment ID. Genesis allocations and mints are not
+    /// payments and are not listed here.
+    pub fn received(&self, blocks: &[Block]) -> Vec<Received> {
+        let mut out = Vec::new();
+        for block in blocks {
+            for (tx_index, tx) in block.transactions.iter().enumerate() {
+                for (output, note, payment_id) in self.open_outputs(tx) {
+                    out.push(Received {
+                        note,
+                        block_number: block.header.block_number,
+                        tx_index,
+                        output,
+                        tx_id: tx.id(),
+                        payment_id,
+                        tx_nullifiers: tx.nullifiers,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn scan_chain(&self, chain: &Blockchain) -> Vec<IncomingNote> {
+        self.scan_blocks(&chain.genesis_notes, &chain.blocks[1..])
+    }
+
+    /// Public genesis allocations and per-block mints (vault releases, fee rewards)
+    /// are recognised by owner tag; shielded outputs by trial-decrypting memos.
+    /// `blocks` are the blocks AFTER genesis, in order.
+    pub fn scan_blocks(&self, genesis_notes: &[Note], blocks: &[Block]) -> Vec<IncomingNote> {
+        let mut out: Vec<IncomingNote> = genesis_notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.owner == self.address.owner)
+            .map(|(i, n)| IncomingNote { note: *n, leaf_index: i, payment_id: NO_PAYMENT_ID })
+            .collect();
+        let mut leaf = genesis_notes.len();
+        let me = fr_to_bytes(&self.address.owner);
+        for block in blocks {
+            for tx in &block.transactions {
+                out.extend(self.scan_tx(tx, leaf));
+                leaf += N_OUT;
+            }
+            for (i, m) in block.mints.iter().enumerate() {
+                if m.owner == me {
+                    let note = Note::mint(m.value, self.address.owner, block.header.block_number, i as u64);
+                    out.push(IncomingNote { note, leaf_index: leaf, payment_id: NO_PAYMENT_ID });
+                }
+                leaf += 1;
+            }
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------
+// Wallet
+// ------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq)]
+pub enum WalletError {
+    InsufficientFunds,
+    AmountTooLarge,
+    Spend(SpendError),
+}
+
+pub struct Wallet {
+    pub(crate) keys: Keys,
+    notes: Vec<IncomingNote>,
+    seen_nullifiers: HashSet<Hash>,
+    /// Nullifiers of our own txs that were sent (or relayed offline) but aren't mined.
+    /// Excluded from the balance so we don't double-spend ourselves while offline.
+    pending_nullifiers: HashSet<Hash>,
+}
+
+impl Wallet {
+    pub fn new(keys: Keys) -> Self {
+        Self { keys, notes: Vec::new(), seen_nullifiers: HashSet::new(), pending_nullifiers: HashSet::new() }
+    }
+
+    pub fn set_pending(&mut self, nullifiers: HashSet<Hash>) {
+        self.pending_nullifiers = nullifiers;
+    }
+
+    pub fn address(&self) -> Address {
+        self.keys.address()
+    }
+
+    pub fn view_key(&self) -> ViewKey {
+        self.keys.view_key()
+    }
+
+    /// Local rescan against a (fully verified) chain object.
+    pub fn sync(&mut self, chain: &Blockchain) {
+        self.sync_blocks(&chain.genesis_notes, &chain.blocks[1..]);
+    }
+
+    /// Local rescan from raw blocks (post-genesis): finds incoming notes and marks spent
+    /// ones by watching nullifiers.
+    pub fn sync_blocks(&mut self, genesis_notes: &[Note], blocks: &[Block]) {
+        self.notes = self.view_key().scan_blocks(genesis_notes, blocks);
+        self.seen_nullifiers.clear();
+        for block in blocks {
+            for tx in &block.transactions {
+                self.seen_nullifiers.extend(tx.nullifiers.iter().copied());
+            }
+        }
+    }
+
+    pub fn unspent(&self) -> Vec<IncomingNote> {
+        self.notes
+            .iter()
+            .filter(|n| {
+                let nf = fr_to_bytes(&n.note.nullifier(self.keys.nk));
+                !self.seen_nullifiers.contains(&nf) && !self.pending_nullifiers.contains(&nf)
+            })
+            .copied()
+            .collect()
+    }
+
+    pub fn balance(&self) -> u128 {
+        self.unspent().iter().map(|n| n.note.value as u128).sum()
+    }
+
+    /// Pay `amount` to `to` (change returns to this wallet). Uses at most 2 notes.
+    pub fn send<R: RngCore + CryptoRng>(
+        &self,
+        ps: &ProofSystem,
+        tree: &MerkleTree,
+        to: &Address,
+        amount: u64,
+        fee: u64,
+        rng: &mut R,
+    ) -> Result<ZKTransaction, WalletError> {
+        self.send_with_id(ps, tree, to, amount, fee, &NO_PAYMENT_ID, rng).map(|(tx, _)| tx)
+    }
+
+    /// Like `send`, with a payment ID (invoice reference) for the recipient, and it also
+    /// returns the two output notes as the sender knows them (the first is the payment): the
+    /// sender needs the payment's blind to prove it later.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with_id<R: RngCore + CryptoRng>(
+        &self,
+        ps: &ProofSystem,
+        tree: &MerkleTree,
+        to: &Address,
+        amount: u64,
+        fee: u64,
+        payment_id: &PaymentId,
+        rng: &mut R,
+    ) -> Result<(ZKTransaction, [Note; N_OUT]), WalletError> {
+        let mut notes = self.unspent();
+        notes.sort_by(|a, b| b.note.value.cmp(&a.note.value));
+        let need = amount as u128 + fee as u128;
+
+        let picked: Vec<IncomingNote> = match notes.as_slice() {
+            [a, ..] if a.note.value as u128 >= need => vec![*a],
+            [a, b, ..] if a.note.value as u128 + b.note.value as u128 >= need => vec![*a, *b],
+            _ => return Err(WalletError::InsufficientFunds),
+        };
+        let total: u128 = picked.iter().map(|n| n.note.value as u128).sum();
+        let change = u64::try_from(total - need).map_err(|_| WalletError::AmountTooLarge)?;
+
+        let spends: Vec<(Note, Fr, usize)> =
+            picked.iter().map(|n| (n.note, self.keys.nk, n.leaf_index)).collect();
+        let me = self.keys.address();
+        build_transfer(ps, tree, &spends, [(amount, to), (change, &me)], fee, payment_id, rng)
+            .map_err(WalletError::Spend)
+    }
+}
