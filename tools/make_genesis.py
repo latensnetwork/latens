@@ -16,8 +16,13 @@ Wallets and keys it makes (secret files stay in --out-dir, mode 0600):
                           receives the 500,000 LTNS quarterly vault release. Split its key with
                           split_key.py (3-of-5 board) right after launch; see TREASURY-SPLIT-GUIDE.md.
   SWAP-HOT.wallet         Wallet #2. The ONLY wallet that goes on the sync server `s`. Gets 200,000 LTNS.
-  VOUCHER-ISSUER.key      Signs one-time early-claim vouchers (5 LTNS each, first 10,000 claims). Keep it
-                          OFF every server. Its public half goes in genesis.json (voucher_public_key).
+  VOUCHER-ISSUER.key      Signs one-time early-claim vouchers (5 LTNS each, first 10,000 claims). Its
+                          public half goes in genesis.json (voucher_public_key). UNLIKE the other secret
+                          files above, a COPY of this one must go on the swap server too (set
+                          CLAIM_VOUCHER_KEY in swap.env), so the "Get my free LTNS" button can mint codes
+                          on demand; keep the original offline as well. This is a smaller risk than the
+                          other keys: the chain itself caps what this key can ever mint at the 50,000 LTNS
+                          claim pool (10,000 claims x 5 LTNS), so a stolen copy can cost at most that.
 
 Numbers (the chain refuses any other total): genesis notes 950,000 LTNS = treasury 750,000 + swap 200,000.
 The chain itself holds the other 50,000 (early-claim pool), the 500,000 founder vesting and the
@@ -198,7 +203,7 @@ def main():
     print(f"\nWrote {gpath}\nsha256 {digest}")
     print("\nNEXT STEPS")
     print(" 1. Back up FOUNDER-COLD.wallet, TREASURY-COLD.wallet, VALIDATOR-REWARDS-COLD.wallet (if made) and VOUCHER-ISSUER.key to offline storage NOW. There is no seed phrase; lose the file, lose the coins.")
-    print(" 2. Those files must NEVER go on a server. SWAP-HOT.wallet goes on sync server s ONLY. genesis.json (public) goes everywhere.")
+    print(" 2. FOUNDER-COLD.wallet, TREASURY-COLD.wallet and VALIDATOR-REWARDS-COLD.wallet must NEVER go on a server. SWAP-HOT.wallet goes on sync server s ONLY. genesis.json (public) goes everywhere. VOUCHER-ISSUER.key is the one exception: put a COPY on the swap server (CLAIM_VOUCHER_KEY in swap.env) so automatic claims work, and also keep the original offline; it can mint at most the 50,000 LTNS claim pool.")
     print("    Then split TREASURY-COLD.wallet with split_key.py (see TREASURY-SPLIT-GUIDE.md).")
     if generated:
         print(" 3. Copy validator-keys/validator-0.key to server v0 ONLY, -1 to v1 ONLY, -2 to v2 ONLY, then delete them from this Mac (or keep one offline backup).")
