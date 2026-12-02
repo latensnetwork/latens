@@ -1,0 +1,902 @@
+//! The Latens wallet app (v0.9.6): `latens quickstart` opens this in your browser.
+//!
+//! A tiny web server that lives inside the program and talks ONLY to this computer
+//! (127.0.0.1). The page it serves shows your balance, lets you send and receive, and shows
+//! whether the program has reached the network. It never talks to a website: the page has no
+//! external scripts, fonts or images, and nothing about your wallet leaves this machine except
+//! through the normal Latens overlay (the same `latens wallet ...` child process the text
+//! menu uses).
+//!
+//! Safety rules, all enforced here (std only, no new dependencies):
+//!   * listens on 127.0.0.1 only, never on a LAN or public address;
+//!   * every request must carry a random per-run token (in the URL you are given, then in a
+//!     header), so another web page or program on this computer cannot drive your wallet;
+//!   * the `Host` header must be this loopback address (blocks DNS-rebinding attacks);
+//!   * only one wallet action runs at a time, so a double click cannot send twice;
+//!   * `send` is validated again here (address is 128 hex chars, amounts are plain decimals)
+//!     before it reaches the wallet, and arguments are passed as separate argv entries
+//!     (never through a shell);
+//!   * the page is served with a strict Content-Security-Policy and `no-store`.
+
+use crate::ai;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PAGE: &str = include_str!("ui.html");
+const PREFERRED_PORT: u16 = 9780;
+const MAX_HEADER: usize = 16 * 1024;
+const MAX_BODY: usize = 4 * 1024;
+/// Re-check the balance this often while connected.
+const AUTO_REFRESH: Duration = Duration::from_secs(120);
+
+/// One overlay network as the page shows it.
+pub struct NetStatus {
+    pub name: String,
+    pub text: String,
+    /// 0 = connecting, 1 = reached a host node, 2 = not available / gave up.
+    pub state: u8,
+}
+
+pub struct Config {
+    /// Random per-run secret; part of the URL we open.
+    pub token: String,
+    /// This wallet's receiving address (128 hex chars).
+    pub address: String,
+    /// The wallet's viewing key (`latens-view1:...`): shown only when the user asks for it.
+    pub view_key: String,
+    /// True when this computer holds the network treasury wallet.
+    pub host_machine: bool,
+    /// Runs `latens wallet ... <extra args>` and returns (exit ok, stdout+stderr).
+    pub wallet: Box<dyn Fn(&[String]) -> (bool, String) + Send + Sync>,
+    pub networks: Box<dyn Fn() -> Vec<NetStatus> + Send + Sync>,
+    /// Called when the user presses Quit (should stop the routers and exit).
+    pub on_quit: Box<dyn Fn() + Send + Sync>,
+    pub open_browser: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Balance {
+    pub mode: String,
+    pub height: u64,
+    /// Decimal LTNS exactly as the wallet prints it, e.g. "2990000" or "12.5".
+    pub amount: String,
+    pub pending: u64,
+}
+
+#[derive(Default)]
+struct Job {
+    kind: &'static str, // "", "refresh", "send", "tool"
+    running: bool,
+    ok: bool,
+    message: String,
+}
+
+#[derive(Default)]
+struct AiJob {
+    running: bool,
+    ok: bool,
+    text: String,
+}
+
+#[derive(Default)]
+struct State {
+    ai: AiJob,
+    balance: Option<Balance>,
+    balance_at: Option<Instant>,
+    balance_unix: u64,
+    job: Job,
+    log: String,
+    /// Set after a send so the next auto-refresh happens right away.
+    stale: bool,
+}
+
+struct Shared {
+    cfg: Config,
+    st: Mutex<State>,
+    busy: AtomicBool,
+    ai_busy: AtomicBool,
+    port: u16,
+}
+
+// ---------------------------------------------------------------------------------------
+// parsing / validation (pure, unit-tested)
+// ---------------------------------------------------------------------------------------
+
+/// Reads the wallet's status line:
+/// `[wallet] online | height 12 | balance 2990000 LTNS | pending sends 0`
+pub fn parse_wallet_line(out: &str) -> Option<Balance> {
+    for line in out.lines().rev() {
+        let Some(rest) = line.trim().strip_prefix("[wallet] ") else { continue };
+        let parts: Vec<&str> = rest.split(" | ").collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        let height = parts[1].strip_prefix("height ").and_then(|h| h.trim().parse::<u64>().ok());
+        let amount = parts[2].strip_prefix("balance ").and_then(|b| b.strip_suffix(" LTNS"));
+        let pending = parts[3].strip_prefix("pending sends ").and_then(|p| p.trim().parse::<u64>().ok());
+        if let (Some(height), Some(amount), Some(pending)) = (height, amount, pending) {
+            if is_decimal(amount) {
+                return Some(Balance { mode: parts[0].to_string(), height, amount: amount.to_string(), pending });
+            }
+        }
+    }
+    None
+}
+
+/// "12", "12.5", "0.000000001": digits with at most 9 decimals (same rule as the wallet).
+pub fn is_decimal(s: &str) -> bool {
+    let (w, f) = s.split_once('.').unwrap_or((s, ""));
+    !(w.is_empty() && f.is_empty())
+        && w.len() <= 20
+        && f.len() <= 9
+        && w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
+}
+
+fn is_zero(s: &str) -> bool {
+    s.bytes().all(|b| b == b'0' || b == b'.')
+}
+
+pub fn is_address(s: &str) -> bool {
+    s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let h = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|x| u8::from_str_radix(x, 16).ok());
+                match h {
+                    Some(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `a=1&b=two` -> value of `key`.
+pub fn form_value(body: &str, key: &str) -> Option<String> {
+    body.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (pct_decode(k) == key).then(|| pct_decode(v).trim().to_string())
+    })
+}
+
+/// What happened on a send, in words for the page: (ok, message).
+pub fn summarize_send(ok: bool, out: &str) -> (bool, String) {
+    let find = |needle: &str| out.lines().find(|l| l.contains(needle)).map(|l| l.trim().to_string());
+    if find("submitted into the Dandelion stem").is_some() {
+        return (true, "Sent. It is pending until it is mined into a block (about a minute).".into());
+    }
+    if find("tx saved to the outbox").is_some() {
+        return (
+            true,
+            "Saved, not sent yet. You are offline, so Latens will send it the next time it reaches the network.".into(),
+        );
+    }
+    if let Some(l) = out.lines().rev().find_map(|l| l.trim().strip_prefix("error: ").map(str::to_string)) {
+        let msg = match l.as_str() {
+            m if m.contains("InsufficientFunds") => "Not enough coins. Remember the fee is added to the amount.".to_string(),
+            m if m.contains("bad --to") => "That address is not valid.".to_string(),
+            m if m.contains("fee below relay minimum") => "The fee is too low. Use at least 0.001.".to_string(),
+            m => format!("The wallet refused: {m}"),
+        };
+        return (false, msg);
+    }
+    if ok {
+        (true, "Done.".into())
+    } else {
+        (false, "The wallet stopped before finishing. Open technical details to see why.".into())
+    }
+}
+
+/// What a received / receipt / verify action printed, in words for the page: (ok, text).
+pub fn summarize_tool(ok: bool, out: &str) -> (bool, String) {
+    if let Some(l) = out.lines().rev().find_map(|l| l.trim().strip_prefix("error: ").map(str::to_string)) {
+        return (false, l);
+    }
+    let keep: Vec<String> = out
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            if l.starts_with("latens-proof1:") {
+                return Some(l.to_string());
+            }
+            ["[received] ", "[receipt] ", "[verified] "].iter().find_map(|tag| l.strip_prefix(tag).map(str::to_string))
+        })
+        .collect();
+    if !keep.is_empty() {
+        (ok, keep.join("\n"))
+    } else if ok {
+        (true, "Done. Nothing to show.".into())
+    } else {
+        (false, "The wallet stopped before finishing. Open technical details to see why.".into())
+    }
+}
+
+/// What a claim printed, in words for the page: (ok, text).
+pub fn summarize_claim(ok: bool, out: &str) -> (bool, String) {
+    if out.contains("claim submitted") {
+        return (
+            true,
+            "Claim sent! Once it is in a block, your 5 free LTNS unlock over 4 weeks: 1.25 LTNS each week, \
+             starting one week from now. Nothing else to do; just open Latens now and then."
+                .into(),
+        );
+    }
+    if let Some(l) = out.lines().rev().find_map(|l| l.trim().strip_prefix("error: ").map(str::to_string)) {
+        let msg = match l.as_str() {
+            m if m.contains("VoucherUsed") => "This code was already used. Each code works once.",
+            m if m.contains("OwnerAlreadyClaimed") => "This wallet already claimed its free LTNS. Each wallet can claim once.",
+            m if m.contains("PoolExhausted") => "All 10,000 free claims have been given out. Sorry!",
+            m if m.contains("BadSignature") => {
+                "This code doesn't match this wallet. Codes are made for one exact address: \
+                 check you sent the address shown on your Receive tab, and that you pasted the whole code."
+            }
+            m if m.contains("NonCanonicalOwner") => "This wallet's address can't claim. Make a new wallet and ask for a new code.",
+            m if m.contains("no reachable peer") => "You are offline. Wait until Latens reaches the network, then try again.",
+            m if m.contains("bad --voucher") || m.contains("bad voucher") => "That code is not complete. Paste the whole code, with the : in the middle.",
+            m if m.contains("could not submit") => "The network did not take the claim. Try again in a few minutes.",
+            _ => return (false, format!("The wallet refused: {l}")),
+        };
+        return (false, msg.to_string());
+    }
+    if ok {
+        (true, "Done.".into())
+    } else {
+        (false, "The wallet stopped before finishing. Open technical details to see why.".into())
+    }
+}
+
+/// The website that hands out free-claim codes for the one-button claim. Put the real site here
+/// before building the app for release (for example "https://latens.example/"); the
+/// LATENS_CLAIM_URL environment variable overrides it. Empty = the button says claims aren't open.
+pub const DEFAULT_CLAIM_URL: &str = "https://buy.latensnetwork.com/";
+
+/// The claim website, ending in '/', or "" when it is not set (or not a plain https address).
+pub fn claim_url() -> String {
+    let u = std::env::var("LATENS_CLAIM_URL").unwrap_or_else(|_| DEFAULT_CLAIM_URL.to_string());
+    let u = u.trim();
+    if !is_claim_url(u) {
+        return String::new();
+    }
+    if u.ends_with('/') {
+        u.to_string()
+    } else {
+        format!("{u}/")
+    }
+}
+
+/// https:// plus only plain characters (it is written into the page's security policy).
+pub fn is_claim_url(u: &str) -> bool {
+    u.strip_prefix("https://").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() < 200
+            && !rest.starts_with('/')
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:/_".contains(&b))
+    })
+}
+
+/// "https://host[:port]" of the claim website, or "".
+fn claim_origin() -> String {
+    let u = claim_url();
+    match u.strip_prefix("https://") {
+        Some(rest) => format!("https://{}", rest.split('/').next().unwrap_or("")),
+        None => String::new(),
+    }
+}
+
+/// Number of zero bits at the start of a hash.
+pub fn leading_zero_bits(d: &[u8]) -> u32 {
+    let mut z = 0;
+    for &b in d {
+        if b == 0 {
+            z += 8;
+        } else {
+            z += b.leading_zeros();
+            break;
+        }
+    }
+    z
+}
+
+/// The claim website's anti-bot puzzle: the smallest nonce such that
+/// sha256("challenge:address:nonce") starts with `bits` zero bits. Tied to this wallet's address,
+/// so a solved puzzle can't be reused for another address.
+pub fn solve_pow(challenge: &str, address: &str, bits: u32) -> u64 {
+    use sha2::{Digest, Sha256};
+    let base = Sha256::new_with_prefix(format!("{challenge}:{address}:").as_bytes());
+    let mut n: u64 = 0;
+    loop {
+        let mut h = base.clone();
+        h.update(n.to_string().as_bytes());
+        if leading_zero_bits(&h.finalize()) >= bits {
+            return n;
+        }
+        n += 1;
+    }
+}
+
+/// A free-claim code: 64 hex (voucher id) ':' 128 hex (signature).
+pub fn is_voucher(s: &str) -> bool {
+    match s.split_once(':') {
+        Some((id, sig)) => {
+            id.len() == 64 && sig.len() == 128 && id.bytes().chain(sig.bytes()).all(|b| b.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
+/// A payment reference as the wallet accepts it (see `wallet::parse_payment_id`).
+pub fn is_reference(s: &str) -> bool {
+    crate::wallet::parse_payment_id(s).is_some()
+}
+
+/// A payment proof as the wallet prints it: `latens-proof1:` + 234 hex characters.
+pub fn is_proof(s: &str) -> bool {
+    s.strip_prefix("latens-proof1:").is_some_and(|h| h.len() == 234 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON (hand written: the output is small and fixed)
+// ---------------------------------------------------------------------------------------
+
+fn jstr(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '<' | '>' | '&' | '\'' => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn tail_lines(s: &str, n: usize) -> String {
+    let v: Vec<&str> = s.lines().collect();
+    v[v.len().saturating_sub(n)..].join("\n")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn state_json(sh: &Shared) -> String {
+    let nets = (sh.cfg.networks)();
+    let st = sh.st.lock().unwrap();
+    let nets_json = nets
+        .iter()
+        .map(|n| format!("{{\"name\":{},\"text\":{},\"state\":{}}}", jstr(&n.name), jstr(&n.text), n.state))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bal = match &st.balance {
+        Some(b) => format!(
+            "{{\"amount\":{},\"height\":{},\"pending\":{},\"mode\":{},\"age\":{}}}",
+            jstr(&b.amount),
+            b.height,
+            b.pending,
+            jstr(&b.mode),
+            now_unix().saturating_sub(st.balance_unix)
+        ),
+        None => "null".into(),
+    };
+    format!(
+        "{{\"address\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
+        jstr(&sh.cfg.address),
+        sh.cfg.host_machine,
+        nets_json,
+        bal,
+        jstr(st.job.kind),
+        st.job.running,
+        st.job.ok,
+        jstr(&st.job.message),
+        st.ai.running,
+        st.ai.ok,
+        jstr(&st.ai.text),
+        jstr(&tail_lines(&st.log, 40)),
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// wallet jobs
+// ---------------------------------------------------------------------------------------
+
+/// Starts a wallet action on its own thread. Returns false if one is already running.
+fn start_job(sh: &Arc<Shared>, kind: &'static str, args: Vec<String>) -> bool {
+    if sh.busy.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    {
+        let mut st = sh.st.lock().unwrap();
+        st.job = Job { kind, running: true, ok: false, message: String::new() };
+    }
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        let (ok, out) = (sh.cfg.wallet)(&args);
+        let mut st = sh.st.lock().unwrap();
+        if let Some(b) = parse_wallet_line(&out) {
+            st.balance = Some(b);
+            st.balance_at = Some(Instant::now());
+            st.balance_unix = now_unix();
+        }
+        st.log = out.clone();
+        st.job = match kind {
+            "send" => {
+                let (ok, message) = summarize_send(ok, &out);
+                st.stale = true;
+                Job { kind, running: false, ok, message }
+            }
+            "tool" => {
+                let (ok, message) = summarize_tool(ok, &out);
+                Job { kind, running: false, ok, message }
+            }
+            "claim" => {
+                let (ok, message) = summarize_claim(ok, &out);
+                Job { kind, running: false, ok, message }
+            }
+            _ => {
+                let got = parse_wallet_line(&out).is_some();
+                Job {
+                    kind,
+                    running: false,
+                    ok: got,
+                    message: if got { String::new() } else { "Could not read your balance. Open technical details to see why.".into() },
+                }
+            }
+        };
+        drop(st);
+        sh.busy.store(false, Ordering::SeqCst);
+    });
+    true
+}
+
+fn auto_refresh_loop(sh: Arc<Shared>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if sh.busy.load(Ordering::SeqCst) {
+            continue;
+        }
+        let connected = (sh.cfg.networks)().iter().any(|n| n.state == 1);
+        let due = {
+            let st = sh.st.lock().unwrap();
+            st.stale || st.balance_at.map_or(true, |t| t.elapsed() >= AUTO_REFRESH)
+        };
+        if connected && due {
+            sh.st.lock().unwrap().stale = false;
+            start_job(&sh, "refresh", vec!["balance".into()]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------------------
+
+struct Req {
+    method: String,
+    path: String,
+    query: String,
+    host: String,
+    token: String,
+    body: String,
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn read_req(s: &mut TcpStream) -> Option<Req> {
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(10))).ok()?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let head_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if buf.len() > MAX_HEADER {
+            return None;
+        }
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let mut first = lines.next()?.split_whitespace();
+    let method = first.next()?.to_string();
+    let target = first.next()?.to_string();
+    let (path, query) = target.split_once('?').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((target, String::new()));
+    let (mut host, mut token, mut len) = (String::new(), String::new(), 0usize);
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "host" => host = v.trim().to_string(),
+                "x-latens-token" => token = v.trim().to_string(),
+                "content-length" => len = v.trim().parse().unwrap_or(usize::MAX),
+                _ => {}
+            }
+        }
+    }
+    if len > MAX_BODY {
+        return None;
+    }
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < len {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    Some(Req { method, path, query, host, token, body: String::from_utf8_lossy(&body).into_owned() })
+}
+
+fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+         connect-src 'self'{}; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n",
+        body.len(),
+        // the one-button claim talks to the official claim website, and to nothing else
+        match claim_origin() {
+            o if o.is_empty() => String::new(),
+            o => format!(" {o}"),
+        }
+    );
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(body.as_bytes());
+}
+
+fn json(s: &mut TcpStream, code: u16, body: &str) {
+    respond(s, code, "application/json; charset=utf-8", body);
+}
+
+fn handle(sh: Arc<Shared>, mut s: TcpStream) {
+    let Some(r) = read_req(&mut s) else { return };
+    let host_ok = r.host == format!("127.0.0.1:{}", sh.port) || r.host == format!("localhost:{}", sh.port);
+    if !host_ok {
+        return respond(&mut s, 403, "text/plain", "forbidden");
+    }
+    if r.method == "GET" && r.path == "/" {
+        let t = r.query.split('&').find_map(|kv| kv.strip_prefix("t=")).unwrap_or("");
+        if !ct_eq(t, &sh.cfg.token) {
+            return respond(
+                &mut s,
+                403,
+                "text/plain; charset=utf-8",
+                "This link is missing its key. Open the address shown in the Latens window.",
+            );
+        }
+        return respond(&mut s, 200, "text/html; charset=utf-8", PAGE);
+    }
+    if !r.path.starts_with("/api/") {
+        return respond(&mut s, 404, "text/plain", "not found");
+    }
+    if !ct_eq(&r.token, &sh.cfg.token) {
+        return json(&mut s, 403, "{\"error\":\"bad token\"}");
+    }
+    match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/state") => json(&mut s, 200, &state_json(&sh)),
+        ("POST", "/api/refresh") => {
+            if start_job(&sh, "refresh", vec!["balance".into()]) {
+                json(&mut s, 200, "{\"started\":true}")
+            } else {
+                json(&mut s, 409, "{\"error\":\"busy\"}")
+            }
+        }
+        ("POST", "/api/send") => {
+            let to = form_value(&r.body, "to").unwrap_or_default();
+            let amount = form_value(&r.body, "amount").unwrap_or_default();
+            let fee = form_value(&r.body, "fee").unwrap_or_default();
+            let reference = form_value(&r.body, "ref").unwrap_or_default();
+            let problem = if !is_address(&to) {
+                Some("That address is not valid. It should be 128 letters and numbers.")
+            } else if !is_decimal(&amount) || is_zero(&amount) {
+                Some("Enter an amount greater than zero, like 5 or 0.25.")
+            } else if !is_decimal(&fee) {
+                Some("Enter a fee like 0.1.")
+            } else if !reference.is_empty() && !is_reference(&reference) {
+                Some("The reference can have 1 to 16 letters, numbers, dots, dashes or underscores (for example trade-5).")
+            } else {
+                None
+            };
+            if let Some(p) = problem {
+                return json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(p)));
+            }
+            let mut args: Vec<String> =
+                vec!["send".into(), "--to".into(), to.to_ascii_lowercase(), "--amount".into(), amount, "--fee".into(), fee];
+            if !reference.is_empty() {
+                args.push("--invoice".into());
+                args.push(reference);
+            }
+            if start_job(&sh, "send", args) {
+                json(&mut s, 200, "{\"started\":true}")
+            } else {
+                json(&mut s, 409, "{\"error\":\"Another action is still running. Wait for it to finish.\"}")
+            }
+        }
+        ("POST", "/api/claim") => {
+            let code: String = form_value(&r.body, "voucher").unwrap_or_default().split_whitespace().collect();
+            if !is_voucher(&code) {
+                return json(
+                    &mut s,
+                    400,
+                    "{\"error\":\"That is not a claim code. A code is two long parts made of 0-9 and a-f, with a : in the middle. Paste the whole thing.\"}",
+                );
+            }
+            if start_job(&sh, "claim", vec!["claim".into(), "--voucher".into(), code.to_ascii_lowercase()]) {
+                json(&mut s, 200, "{\"started\":true}")
+            } else {
+                json(&mut s, 409, "{\"error\":\"Another action is still running. Wait for it to finish.\"}")
+            }
+        }
+        ("GET", "/api/claimcfg") => json(&mut s, 200, &format!("{{\"url\":{}}}", jstr(&claim_url()))),
+        ("POST", "/api/pow") => {
+            let challenge = form_value(&r.body, "challenge").unwrap_or_default();
+            let bits: u32 = form_value(&r.body, "bits").and_then(|b| b.parse().ok()).unwrap_or(0);
+            let shape_ok = !challenge.is_empty()
+                && challenge.len() <= 200
+                && challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b));
+            if !shape_ok || !(8..=30).contains(&bits) {
+                return json(&mut s, 400, "{\"error\":\"The claim website sent a puzzle this app does not understand.\"}");
+            }
+            let nonce = solve_pow(&challenge, &sh.cfg.address.to_ascii_lowercase(), bits);
+            json(&mut s, 200, &format!("{{\"nonce\":\"{nonce}\"}}"))
+        }
+        ("GET", "/api/viewkey") => json(&mut s, 200, &format!("{{\"viewkey\":{}}}", jstr(&sh.cfg.view_key))),
+        ("POST", "/api/received") | ("POST", "/api/receipt") | ("POST", "/api/verify") => {
+            let id = form_value(&r.body, "id").unwrap_or_default();
+            let proof = form_value(&r.body, "proof").unwrap_or_default();
+            let mut args: Vec<String> = Vec::new();
+            match r.path.as_str() {
+                "/api/verify" => {
+                    if !is_proof(&proof) {
+                        return json(&mut s, 400, "{\"error\":\"That does not look like a Latens receipt. It starts with latens-proof1: and has no spaces.\"}");
+                    }
+                    args.extend(["verify-receipt".to_string(), "--proof".to_string(), proof]);
+                }
+                path => {
+                    if !id.is_empty() && !is_reference(&id) {
+                        return json(&mut s, 400, "{\"error\":\"The reference can have 1 to 16 letters, numbers, dots, dashes or underscores.\"}");
+                    }
+                    args.push(if path == "/api/received" { "received" } else { "receipt" }.to_string());
+                    if !id.is_empty() {
+                        args.extend(["--invoice".to_string(), id]);
+                    }
+                }
+            }
+            if start_job(&sh, "tool", args) {
+                json(&mut s, 200, "{\"started\":true}")
+            } else {
+                json(&mut s, 409, "{\"error\":\"Another action is still running. Wait for it to finish.\"}")
+            }
+        }
+        ("POST", "/api/ask") => {
+            let q = form_value(&r.body, "q").unwrap_or_default();
+            if let Err(why) = ai::guard(&q) {
+                return json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(&why)));
+            }
+            if sh.ai_busy.swap(true, Ordering::SeqCst) {
+                return json(&mut s, 409, "{\"error\":\"The helper is still answering. Wait a moment.\"}");
+            }
+            {
+                let mut st = sh.st.lock().unwrap();
+                st.ai = AiJob { running: true, ok: false, text: String::new() };
+            }
+            let sh2 = sh.clone();
+            std::thread::spawn(move || {
+                let res = ai::Ai::from_env().ask(&q);
+                let mut st = sh2.st.lock().unwrap();
+                st.ai = match res {
+                    Ok(t) => AiJob { running: false, ok: true, text: t },
+                    Err(e) => AiJob { running: false, ok: false, text: e },
+                };
+                drop(st);
+                sh2.ai_busy.store(false, Ordering::SeqCst);
+            });
+            json(&mut s, 200, "{\"started\":true}")
+        }
+        ("POST", "/api/quit") => {
+            json(&mut s, 200, "{\"bye\":true}");
+            let _ = s.flush();
+            (sh.cfg.on_quit)();
+        }
+        _ => respond(&mut s, 405, "text/plain", "method not allowed"),
+    }
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let c = Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(windows)]
+    let c = {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd").args(["/C", "start", ""]).arg(url).creation_flags(0x0800_0000).spawn()
+    };
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    let c = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = c;
+}
+
+/// Starts the app and serves it until the user quits. Call from the main thread.
+pub fn run(cfg: Config) -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", PREFERRED_PORT)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
+    let port = listener.local_addr()?.port();
+    let url = format!("http://127.0.0.1:{port}/?t={}", cfg.token);
+    let open = cfg.open_browser;
+    let sh = Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), port });
+    println!("\nLatens is open in your browser. If it did not open, copy this address into your browser:\n  {url}\n");
+    println!("Keep this window open while you use Latens. Press Ctrl-C here (or Quit in the app) to stop.");
+    if open {
+        open_in_browser(&url);
+    }
+    let bg = sh.clone();
+    std::thread::spawn(move || auto_refresh_loop(bg));
+    for conn in listener.incoming() {
+        if let Ok(s) = conn {
+            let sh = sh.clone();
+            std::thread::spawn(move || handle(sh, s));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_website_address_and_puzzle() {
+        assert!(is_claim_url("https://latens.example/"));
+        assert!(is_claim_url("https://swap.latens.example:8443/claims/"));
+        for bad in ["http://latens.example/", "https://", "https:///x", "https://a b", "https://x;script-src *", "javascript:x"] {
+            assert!(!is_claim_url(bad), "{bad}");
+        }
+        assert_eq!(leading_zero_bits(&[0, 0, 0x1f, 0xff]), 19);
+        assert_eq!(leading_zero_bits(&[0x80]), 0);
+        use sha2::{Digest, Sha256};
+        let n = solve_pow("1700000000.abcd.ef01", &"ab".repeat(64), 12);
+        let h = Sha256::digest(format!("1700000000.abcd.ef01:{}:{n}", "ab".repeat(64)).as_bytes());
+        assert!(leading_zero_bits(&h) >= 12);
+    }
+
+    #[test]
+    fn claim_codes_and_messages() {
+        let good = format!("{}:{}", "a".repeat(64), "B".repeat(128));
+        assert!(is_voucher(&good));
+        assert!(!is_voucher(&"a".repeat(64)));
+        assert!(!is_voucher(&format!("{}:{}", "a".repeat(63), "b".repeat(128))));
+        assert!(!is_voucher(&format!("{}:{}x", "a".repeat(64), "b".repeat(127))));
+        let (ok, m) = summarize_claim(true, "[wallet] claim submitted: 5 LTNS unlock over 28 days once it is in a block");
+        assert!(ok && m.contains("1.25 LTNS each week"));
+        for (err, want) in [
+            ("VoucherUsed", "already used"),
+            ("OwnerAlreadyClaimed", "already claimed"),
+            ("PoolExhausted", "10,000"),
+            ("BadSignature", "doesn't match this wallet"),
+        ] {
+            let out = format!("error: this voucher cannot be redeemed by this wallet: {err}\n");
+            let (ok, m) = summarize_claim(false, &out);
+            assert!(!ok && m.contains(want), "{err}: {m}");
+        }
+        let (ok, m) = summarize_claim(false, "error: no reachable peer: connect to a node to submit the claim\n");
+        assert!(!ok && m.contains("offline"));
+    }
+
+    #[test]
+    fn reads_the_wallet_status_line() {
+        let out = "[zk] deriving...\n[wallet] synced 3 new block(s) (tier 3 tor ok x2)\n[wallet] online | height 12 | balance 2990000 LTNS | pending sends 0\n";
+        let b = parse_wallet_line(out).unwrap();
+        assert_eq!((b.mode.as_str(), b.height, b.amount.as_str(), b.pending), ("online", 12, "2990000", 0));
+        let off = "[wallet] OFFLINE (cached chain) | height 7 | balance 0.000001 LTNS | pending sends 2";
+        let b = parse_wallet_line(off).unwrap();
+        assert_eq!((b.mode.as_str(), b.amount.as_str(), b.pending), ("OFFLINE (cached chain)", "0.000001", 2));
+        assert!(parse_wallet_line("[wallet] online | height x | balance 1 LTNS | pending sends 0").is_none());
+        assert!(parse_wallet_line("[wallet] online | height 1 | balance <b>1</b> LTNS | pending sends 0").is_none());
+        assert!(parse_wallet_line("nothing here").is_none());
+    }
+
+    #[test]
+    fn decimals_and_addresses() {
+        for ok in ["1", "12.5", "0.000000001", ".5", "5."] {
+            assert!(is_decimal(ok), "{ok}");
+        }
+        for bad in ["", ".", "-1", "1e5", "1.0000000001", "1,5", " 1", "0x10"] {
+            assert!(!is_decimal(bad), "{bad}");
+        }
+        assert!(is_zero("0") && is_zero("0.000") && !is_zero("0.001"));
+        assert!(is_address(&"ab".repeat(64)));
+        assert!(!is_address(&"ab".repeat(63)) && !is_address(&"zz".repeat(64)));
+    }
+
+    #[test]
+    fn form_decoding() {
+        assert_eq!(form_value("to=ab%20cd&amount=1.5&fee=0.1", "to").as_deref(), Some("ab cd"));
+        assert_eq!(form_value("to=x&amount=1%2E5", "amount").as_deref(), Some("1.5"));
+        assert_eq!(form_value("a=1", "b"), None);
+        assert_eq!(form_value("a=100%", "a").as_deref(), Some("100%"));
+        assert_eq!(form_value("a=%zz", "a").as_deref(), Some("%zz"));
+    }
+
+    #[test]
+    fn send_messages() {
+        let (ok, m) = summarize_send(true, "[wallet] submitted into the Dandelion stem (tier 3 tor ok x1); pending until mined");
+        assert!(ok && m.starts_with("Sent."));
+        let (ok, m) = summarize_send(true, "[wallet] offline: tx saved to the outbox and will be submitted next time you're online");
+        assert!(ok && m.starts_with("Saved, not sent"));
+        let (ok, m) = summarize_send(false, "error: InsufficientFunds");
+        assert!(!ok && m.contains("Not enough"));
+        let (ok, _) = summarize_send(false, "");
+        assert!(!ok);
+    }
+
+    #[test]
+    fn json_escaping_blocks_markup() {
+        assert_eq!(jstr("a\"b\n<script>"), "\"a\\\"b\\n\\u003cscript\\u003e\"");
+    }
+
+    #[test]
+    fn constant_time_compare() {
+        assert!(ct_eq("abc", "abc") && !ct_eq("abc", "abd") && !ct_eq("abc", "ab"));
+    }
+
+    #[test]
+    fn tool_output_is_summarised_in_words() {
+        let proof = format!("latens-proof1:{}", "ab".repeat(117));
+        assert!(is_proof(&proof));
+        assert!(!is_proof("latens-proof1:abcd") && !is_proof(&format!("{proof}0")) && !is_proof(&"ab".repeat(117)));
+        assert!(!is_proof(&format!("latens-proof1:{}", "zz".repeat(117))));
+        let out = format!("[zk] deriving...\n[wallet] online | height 9 | balance 1 LTNS | pending sends 0\n[receipt] 100 LTNS | block 1 | invoice trade-5 | tx abcdef012345\n{proof}\n");
+        let (ok, text) = summarize_tool(true, &out);
+        assert!(ok);
+        assert_eq!(text, format!("100 LTNS | block 1 | invoice trade-5 | tx abcdef012345\n{proof}"));
+        let (ok, text) = summarize_tool(false, "[wallet] x\nerror: no matching payment found in a block yet\n");
+        assert!(!ok && text == "no matching payment found in a block yet");
+        let (ok, text) = summarize_tool(true, "[received] 0 payment(s), 0 LTNS in total\n");
+        assert!(ok && text == "0 payment(s), 0 LTNS in total");
+        assert_eq!(summarize_tool(true, "").1, "Done. Nothing to show.");
+    }
+
+    #[test]
+    fn references_follow_the_wallet_rule() {
+        assert!(is_reference("trade-5") && is_reference("00112233445566778899aabbccddeeff"));
+        assert!(!is_reference("") && !is_reference("two words") && !is_reference("send") && !is_reference("a-very-long-reference-x"));
+    }
+}

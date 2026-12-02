@@ -1,0 +1,29 @@
+Copyright (c) 2026 Latens Network LLC.
+
+The Latens software, including the node, wallet, tools and documentation in
+this repository, is owned by Latens Network LLC, a Texas limited liability
+company (Texas filing number 6000068936).
+
+LICENSE
+The code and documentation in this repository are licensed under either of
+
+  * Apache License, Version 2.0 (LICENSE-APACHE or
+    https://www.apache.org/licenses/LICENSE-2.0)
+  * MIT license (LICENSE-MIT or https://opensource.org/licenses/MIT)
+
+at your option (SPDX: MIT OR Apache-2.0).
+
+Unless you explicitly state otherwise, any contribution you intentionally submit
+for inclusion in this work, as defined in the Apache-2.0 license, is licensed as
+above, without any additional terms or conditions.
+
+BETA NOTICE
+Latens is Mainnet Beta software and has NOT been independently audited. It is
+provided "as is", without warranty of any kind. Use it at your own risk.
+
+NAMES AND MARKS
+"Latens", "Latens Network", "LTNS" and the Latens logo are names and marks of
+Latens Network LLC. The licenses above cover the code, not these names or the
+logo. You may not use them to name or promote a fork, a competing network or a
+token in a way that suggests it is the official Latens or is endorsed by Latens
+Network LLC. Saying "compatible with Latens" or "based on Latens" accurately is fine.

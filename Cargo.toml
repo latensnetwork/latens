@@ -1,0 +1,74 @@
+[package]
+name = "latens"
+version = "0.9.5"
+edition = "2021"
+authors = ["Latens Network LLC"]
+license = "MIT OR Apache-2.0"
+description = "Experimental shielded blockchain node (transparent Halo2 proofs, no trusted setup). NOT audited, NOT production-ready."
+
+[features]
+default = []
+# Optional Bluetooth Low Energy relay for nearby/offline peers. OFF by default because
+# Bluetooth reveals physical proximity and can leak device identifiers (see src/ble.rs).
+bluetooth = ["dep:btleplug", "dep:futures", "dep:uuid", "dep:dbus", "dep:bluer"]
+# Only for `cargo fuzz` (see fuzz/README.md): exposes the modules as a library so the fuzz
+# targets can call decode_frame / apply_block. Normal builds never turn this on.
+fuzzing = []
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ed25519-dalek = "2"
+getrandom = "0.2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+rand = "0.8"
+rand_chacha = "0.3"
+# wallet file passphrase (v0.9.6): Argon2id key derivation, wiping secrets, hidden typing
+argon2 = "0.5"
+zeroize = "1"
+rpassword = "7"
+
+# networking: 4-tier stack. I2P (SOCKS5) -> Yggdrasil (direct TCP over 200::/7) -> Tor (SOCKS5)
+# -> Bluetooth/LAN store-and-forward when offline. Optional clearnet lane (hybrid mode) for block sync only.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-socks = "0.5"
+bincode = "1"
+# quickstart (v0.9.5): I2P b32 addresses of the host's I2P destination.
+sha2 = "0.10"
+
+# zk stack: Halo2 (IPA commitments over the Pasta curves). TRANSPARENT: there is no trusted
+# setup, no ceremony and no toxic waste. The public parameters are a deterministic function
+# of the circuit size. The circuit field is Pallas::Base (Fp).
+halo2_proofs = "0.3"
+halo2_gadgets = "0.5"
+ff = "0.13"
+
+# Bluetooth (feature-gated)
+btleplug = { version = "0.11", optional = true }
+futures = { version = "0.3", optional = true }
+uuid = { version = "1", optional = true }
+# Linux BlueZ backend links libdbus; `vendored` builds it from source so no system
+# headers are needed. Harmless on other platforms.
+dbus = { version = "0.9", optional = true, features = ["vendored"] }
+
+# quickstart (v0.9.5): stop the bundled i2pd / yggstack with us (signals, PDEATHSIG, Job object).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Linux-only GATT server + advertising (the receiving side of the relay).
+# btleplug can only act as a BLE *central*, so it cannot receive.
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", optional = true, features = ["bluetoothd"] }
+
+# Halo2 proving is heavy; keep dev builds usable.
+[profile.dev]
+opt-level = 3
+
+[profile.test]
+opt-level = 3
