@@ -23,15 +23,15 @@ with SOL) or on its P2P offer board, then come back here to receive it.
      macOS   : right-click "Start Latens.command" > Open > Open
                (only the first time; after that a double-click works).
      Linux   : open a terminal in this folder and run  ./start-latens.sh
-3. Wait about a minute while it connects and reaches the network. It
-   tries I2P, Yggdrasil and Tor at the same time and uses whichever
-   answers (usually Yggdrasil first, I2P can take a few minutes the
-   very first time).
-4. You get a menu:
-     [1] Check balance   [2] Send coins   [3] Show my address
-     [4] Network status  [q] Quit
-   Give your address (option 3) to whoever is sending you coins, then
-   check your balance. A payment shows up after the next block (~30 s).
+3. Wait a minute or two while it connects. Your wallet talks to the
+   network over I2P first and Tor second (both included). I2P can take
+   a few minutes the very first time.
+4. The wallet opens in your web browser (it runs on your own computer,
+   not on a website): balance, send, receive and network status.
+   Give your address (Receive) to whoever is sending you coins. A payment
+   shows up after the next block (~30 s).
+   New here? The "Get coins" tab has a free claim for the first 10,000
+   wallets (5 LTNS, unlocked weekly over 28 days).
 
 Your wallet key is  latens-data/my.wallet . Back it up; whoever has that
 file has your coins. Deleting the folder deletes your wallet.
@@ -39,7 +39,7 @@ file has your coins. Deleting the folder deletes your wallet.
 If Tor is blocked where you are, it switches to Snowflake bridges
 automatically. You can also put bridge lines from
 https://bridges.torproject.org into  latens-data/bridges.txt .
-If one network doesn't work, the others still do; [4] shows which.
+If one network doesn't work, the other still does; Network status shows which.
 
 Windows: I2P shows a small "i2pd" icon in the notification area while
 Latens runs. Leave it alone; it closes when Latens closes.

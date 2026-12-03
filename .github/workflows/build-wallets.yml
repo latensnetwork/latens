@@ -1,0 +1,144 @@
+# Builds the PUBLIC Windows and Linux wallet downloads for Latens Mainnet Beta and puts them in a DRAFT release.
+# Run it from GitHub: Actions tab > "Build wallet downloads" > Run workflow. Nothing is public until a person
+# publishes the draft release. The macOS zip is built on a Mac (Latens-Launch/mainnet/make-mac-package.sh) and
+# added to the same draft by hand.
+name: Build wallet downloads
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  TOR_V: "16.0.1"
+  I2PD_V: "3.0.0"
+  YGG_V: "1.0.6"
+  FP: 3c9652832311768d839be91ec95e414e45f6dfe13265e205bfa9bd83d8bcdd33
+  GENESIS_SHA: 058768a2cc925881a92110d041827d006a1e951d88fe5c0b060dca1d518611cd
+  BADRE: '(^|/)(host-secrets|latens-data|network-secrets)(/|$)|\.(key|wallet|pem|plain-backup)$|(^|/)(signed_slot|yggdrasil\.json|i2p-host\.dat|swap\.env|\.env)$'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Genesis is the mainnet one
+        run: echo "$GENESIS_SHA  network-mainnet/genesis.json" | sha256sum -c -
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools build-essential libboost-program-options-dev libssl-dev zlib1g-dev libzstd-dev libjitterentropy3-dev zip
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build latens (static Linux)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Fingerprint and chain check
+        run: |
+          OUT=$(target/x86_64-unknown-linux-musl/release/latens genesis-check --genesis network-mainnet/genesis.json 2>&1)
+          echo "$OUT" | grep -E "chain_id|circuit fingerprint"
+          echo "$OUT" | grep -q "circuit fingerprint $FP"
+          echo "$OUT" | grep -q "chain_id latens-mainnet-beta-1"
+      - name: Build static i2pd (i2pd publishes no portable Linux binary)
+        run: bash packaging/build_i2pd_linux_static.sh "$RUNNER_TEMP/nets"
+      - name: Download Tor and yggstack
+        run: |
+          f=tor-expert-bundle-linux-x86_64-$TOR_V.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://dist.torproject.org/torbrowser/$TOR_V/$f" \
+            || curl -fsSL -o "$RUNNER_TEMP/$f" "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_V/$f"
+          curl -fsSL -o "$RUNNER_TEMP/yggstack" "https://github.com/yggdrasil-network/yggstack/releases/download/$YGG_V/yggstack-linux-amd64-static"
+      - name: Assemble the Linux package
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          W="$RUNNER_TEMP/w"; L="$W/Latens"; mkdir -p "$L/network" "$L/i2p" "$L/yggdrasil" "$W/certs"
+          tar -xzf "$RUNNER_TEMP/tor-expert-bundle-linux-x86_64-$TOR_V.tar.gz" -C "$L"; rm -rf "$L/debug"
+          cp target/x86_64-unknown-linux-musl/release/latens "$L/"
+          cp "$RUNNER_TEMP/nets/i2pd-$I2PD_V-linux-x86_64-static" "$L/i2p/i2pd"
+          tar -xzf "$RUNNER_TEMP/nets/i2pd-$I2PD_V-src.tar.gz" -C "$W/certs" --strip-components=2 "i2pd-$I2PD_V/contrib/certificates"
+          cp -r "$W/certs/certificates" "$L/i2p/"
+          cp "$RUNNER_TEMP/yggstack" "$L/yggdrasil/yggstack"
+          cp packaging/launchers/start-latens.sh packaging/launchers/host-network.sh packaging/README-FIRST.txt LICENSE-MIT LICENSE-APACHE COPYRIGHT "$L/"
+          cp network-mainnet/genesis.json network-mainnet/peers.txt "$L/network/"
+          chmod +x "$L/latens" "$L"/*.sh "$L/i2p/i2pd" "$L/yggdrasil/yggstack" "$L"/tor/tor 2>/dev/null || true
+          (cd "$W" && zip -qr -X "$GITHUB_WORKSPACE/Latens-v$VER-linux-x64.zip" Latens)
+      - name: Secret scan
+        run: |
+          HIT=$(unzip -Z1 Latens-*-linux-x64.zip | grep -E "$BADRE" || true)
+          NET=$(unzip -Z1 Latens-*-linux-x64.zip | grep -E '^Latens/network/' | grep -vE '^Latens/network/(genesis\.json|peers\.txt)?$' || true)
+          if [ -n "$HIT$NET" ]; then echo "STOP: secret-like files:"; echo "$HIT"; echo "$NET"; exit 1; fi
+          echo "Secret scan passed."; ls -lh Latens-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: latens-linux
+          path: Latens-*-linux-x64.zip
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Genesis is the mainnet one
+        run: echo "$GENESIS_SHA  network-mainnet/genesis.json" | sha256sum -c -
+      - name: Build latens.exe
+        run: cargo build --release
+      - name: Fingerprint and chain check
+        run: |
+          OUT=$(target/release/latens.exe genesis-check --genesis network-mainnet/genesis.json 2>&1)
+          echo "$OUT" | grep -E "chain_id|circuit fingerprint"
+          echo "$OUT" | grep -q "circuit fingerprint $FP"
+          echo "$OUT" | grep -q "chain_id latens-mainnet-beta-1"
+      - name: Download Tor, i2pd and yggstack
+        run: |
+          T=$(cygpath -u "$RUNNER_TEMP")
+          f=tor-expert-bundle-windows-x86_64-$TOR_V.tar.gz
+          curl -fsSL -o "$T/$f" "https://dist.torproject.org/torbrowser/$TOR_V/$f" \
+            || curl -fsSL -o "$T/$f" "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_V/$f"
+          curl -fsSL -o "$T/i2pd.zip" "https://github.com/PurpleI2P/i2pd/releases/download/$I2PD_V/i2pd_${I2PD_V}_win64_mingw.zip"
+          curl -fsSL -o "$T/i2pd-src.tar.gz" "https://github.com/PurpleI2P/i2pd/archive/refs/tags/$I2PD_V.tar.gz"
+          curl -fsSL -o "$T/yggstack.exe" "https://github.com/yggdrasil-network/yggstack/releases/download/$YGG_V/yggstack-windows-amd64.exe"
+      - name: Assemble the Windows package
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          T=$(cygpath -u "$RUNNER_TEMP"); W="$T/w"; L="$W/Latens"; mkdir -p "$L/network" "$L/i2p" "$L/yggdrasil" "$W/certs" "$W/i2pwin"
+          tar -xzf "$T/tor-expert-bundle-windows-x86_64-$TOR_V.tar.gz" -C "$L"; rm -rf "$L/debug"
+          cp target/release/latens.exe "$L/"
+          7z e -y -o"$(cygpath -w "$W/i2pwin")" "$(cygpath -w "$T/i2pd.zip")" i2pd.exe -r > /dev/null
+          cp "$W/i2pwin/i2pd.exe" "$L/i2p/i2pd.exe"
+          tar -xzf "$T/i2pd-src.tar.gz" -C "$W/certs" --strip-components=2 "i2pd-$I2PD_V/contrib/certificates"
+          cp -r "$W/certs/certificates" "$L/i2p/"
+          cp "$T/yggstack.exe" "$L/yggdrasil/yggstack.exe"
+          cp "packaging/launchers/Start Latens.bat" "packaging/launchers/Host Network.bat" packaging/README-FIRST.txt LICENSE-MIT LICENSE-APACHE COPYRIGHT "$L/"
+          cp network-mainnet/genesis.json network-mainnet/peers.txt "$L/network/"
+          (cd "$W" && 7z a -tzip -mx=9 "$(cygpath -w "$GITHUB_WORKSPACE")\\Latens-v$VER-windows-x64.zip" Latens > /dev/null)
+      - name: Secret scan
+        run: |
+          LIST=$(7z l -slt Latens-*-windows-x64.zip | sed -n 's/^Path = //p' | tr '\\' '/')
+          HIT=$(echo "$LIST" | grep -E "$BADRE" || true)
+          NET=$(echo "$LIST" | grep -E '^Latens/network/' | grep -vE '^Latens/network/(genesis\.json|peers\.txt)?$' || true)
+          if [ -n "$HIT$NET" ]; then echo "STOP: secret-like files:"; echo "$HIT"; echo "$NET"; exit 1; fi
+          echo "Secret scan passed."; ls -lh Latens-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: latens-windows
+          path: Latens-*-windows-x64.zip
+
+  draft-release:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+          merge-multiple: true
+      - name: SHA256SUMS and draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          cd dl && sha256sum Latens-*.zip | tee SHA256SUMS-windows-linux.txt
+          cp ../network-mainnet/genesis.json .
+          gh release create "v$VER-mainnet-beta" --draft --target "$GITHUB_SHA" \
+            --title "Latens v$VER Mainnet Beta (unaudited)" \
+            --notes "DRAFT. Windows and Linux built by GitHub Actions; add the macOS zip and the combined SHA256SUMS.txt before publishing." \
+            Latens-*.zip SHA256SUMS-windows-linux.txt genesis.json
