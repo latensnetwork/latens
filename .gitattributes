@@ -1,0 +1,3 @@
+# Byte-exact files: never change line endings (the genesis hash must match on every computer).
+network-mainnet/** -text
+*.json -text
