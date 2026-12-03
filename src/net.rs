@@ -77,6 +77,12 @@ pub(crate) const TX_FRAME_BYTES: usize = 6 * 1024;
 const MAX_TX_FRAME: usize = TX_FRAME_BYTES; // a tx/stem message never legitimately exceeds this
 const MAX_PEERS: usize = 256;
 const BLOCKS_PER_RESPONSE: usize = 2; // 2 * ~1.5 MB worst case (400 txs) stays under MAX_FRAME
+/// Blocks per `GetBlocksMany` reply. Most blocks are small or empty, so a first sync over a
+/// slow overlay needs ~30x fewer round trips than with BLOCKS_PER_RESPONSE.
+const MAX_BLOCKS_PER_BATCH: usize = 64;
+/// A `GetBlocksMany` reply stops adding blocks once its encoded size would pass this (the
+/// first block is always sent, and one block is at most ~1.6 MiB). Well under MAX_FRAME.
+const BATCH_BYTE_BUDGET: usize = 3 * 1024 * 1024;
 const FANOUT: usize = 8;
 /// Below this slot time, blocks routinely take longer than a slot to cross Tor/I2P
 /// (measured ~12-16 s per fresh onion connection), so validators extend stale tips.
@@ -137,6 +143,11 @@ pub enum Msg {
     // ---- v0.9.6 ----
     /// An early free claim (issuer-signed voucher), gossiped so a proposer puts it on-chain.
     Claim(Claim),
+    // ---- v0.9.6, network only (not consensus; appended so older tags stay the same) ----
+    /// Like `GetBlocks`, but the reply may hold up to `max` blocks (capped by
+    /// MAX_BLOCKS_PER_BATCH and a byte budget). Older nodes don't know it and hang up; the
+    /// client then falls back to `GetBlocks` (see `Session::get_blocks_batch`).
+    GetBlocksMany { from_height: u64, max: u32 },
 }
 
 fn invalid<E: std::fmt::Display>(e: E) -> io::Error {
@@ -316,7 +327,7 @@ pub(crate) fn msg_cost(m: &Msg) -> f64 {
     match m {
         Msg::Cover(_) => 1.0,
         Msg::GetPeers => 2.0,
-        Msg::GetBlocks { .. } => 4.0,
+        Msg::GetBlocks { .. } | Msg::GetBlocksMany { .. } => 4.0,
         Msg::Stem { .. } | Msg::Tx(_) => 3.0,
         Msg::Block(_) => 10.0,
         Msg::Peers(_) | Msg::Blocks(_) | Msg::Relay { .. } => 1.0,
@@ -366,7 +377,7 @@ impl MultiTransport {
     /// faster too. Only used for public, non-identifying requests (blocks, hashes, tip).
     pub async fn session(&self, peer: &str) -> io::Result<Session> {
         let stream = self.connect(peer).await?;
-        Ok(Session { t: self.clone(), peer: peer.to_string(), stream: Some(stream) })
+        Ok(Session { t: self.clone(), peer: peer.to_string(), stream: Some(stream), legacy: false })
     }
 }
 
@@ -376,6 +387,8 @@ pub struct Session {
     t: Transport,
     peer: String,
     stream: Option<TcpStream>,
+    /// Set once the peer failed a `GetBlocksMany` (an older node): use `GetBlocks` from then on.
+    legacy: bool,
 }
 
 async fn exchange(stream: &mut TcpStream, msg: &Msg) -> io::Result<Msg> {
@@ -429,6 +442,23 @@ impl Session {
             _ => Err(invalid("unexpected reply to GetBlocks")),
         }
     }
+
+    /// Up to MAX_BLOCKS_PER_BATCH blocks from `from_height` in ONE round trip. If the peer is
+    /// an older node that doesn't know the request, falls back to the 2-block `get_blocks`.
+    pub async fn get_blocks_batch(&mut self, from_height: u64) -> io::Result<Vec<Block>> {
+        if !self.legacy {
+            let req = Msg::GetBlocksMany { from_height, max: MAX_BLOCKS_PER_BATCH as u32 };
+            match self.request(&req).await {
+                Ok(Msg::Blocks(bs)) if bs.len() <= MAX_BLOCKS_PER_BATCH => return Ok(bs),
+                Ok(_) => return Err(invalid("unexpected reply to GetBlocksMany")),
+                Err(_) => {
+                    self.legacy = true;
+                    self.stream = None;
+                }
+            }
+        }
+        self.get_blocks(from_height).await
+    }
 }
 
 // ------------------------------------------------------------
@@ -451,6 +481,23 @@ pub(crate) fn serve_sync(chain: &Blockchain, msg: &Msg, lag: u64) -> Option<Msg>
             let end = usize::try_from(visible).unwrap_or(usize::MAX).saturating_add(1);
             let take = end.saturating_sub(start).min(BLOCKS_PER_RESPONSE);
             Some(Msg::Blocks(chain.blocks.iter().skip(start).take(take).cloned().collect()))
+        }
+        Msg::GetBlocksMany { from_height, max } => {
+            let start = usize::try_from(*from_height).unwrap_or(usize::MAX);
+            let end = usize::try_from(visible).unwrap_or(usize::MAX).saturating_add(1);
+            let cap = (*max as usize).clamp(1, MAX_BLOCKS_PER_BATCH);
+            let take = end.saturating_sub(start).min(cap);
+            let mut out: Vec<Block> = Vec::new();
+            let mut bytes = 0usize;
+            for b in chain.blocks.iter().skip(start).take(take) {
+                let n = codec().serialized_size(b).unwrap_or(u64::MAX) as usize;
+                if !out.is_empty() && bytes.saturating_add(n) > BATCH_BYTE_BUDGET {
+                    break;
+                }
+                bytes = bytes.saturating_add(n);
+                out.push(b.clone());
+            }
+            Some(Msg::Blocks(out))
         }
         _ => None,
     }
@@ -736,7 +783,7 @@ pub async fn sync_chain_hybrid(
                 return Err(invalid("sync limit reached"));
             }
             let from_height = chain.tip_height() + 1;
-            let bs = match s.get_blocks(from_height).await {
+            let bs = match s.get_blocks_batch(from_height).await {
                 Ok(bs) => bs,
                 Err(e) => {
                     last_err = Some(e);
@@ -1190,7 +1237,7 @@ impl Node {
             // connection flood the peer table with attacker onions (eclipse attack).
             // We only learn peers from replies to our own GetPeers (sync_task).
             Msg::Peers(_) => None,
-            Msg::GetBlocks { .. } => {
+            Msg::GetBlocks { .. } | Msg::GetBlocksMany { .. } => {
                 if !self.serve_budget.lock().unwrap().allow() {
                     return Some(Msg::Blocks(Vec::new()));
                 }

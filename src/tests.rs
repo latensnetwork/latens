@@ -1551,6 +1551,42 @@ fn claims_are_rewound_by_a_reorg() {
 }
 
 #[test]
+fn batch_block_request_returns_many_blocks_and_the_old_request_still_returns_two() {
+    let w = world();
+    let mut c = mock_chain(&w);
+    let mut ts = c.tip().header.timestamp;
+    for _ in 0..70 {
+        ts = step_at(&w, &mut c, ts + SLOT).header.timestamp;
+    }
+    let blocks_of = |m: Option<Msg>| match m {
+        Some(Msg::Blocks(bs)) => bs,
+        other => panic!("{other:?}"),
+    };
+    // Old request: still 2 blocks, so wallets built before the batch request keep working.
+    let old = blocks_of(crate::net::serve_sync(&c, &Msg::GetBlocks { from_height: 1 }, 0));
+    assert_eq!(old.len(), 2);
+    // New request: up to 64 (capped by the server whatever the client asks), in order.
+    let many = blocks_of(crate::net::serve_sync(&c, &Msg::GetBlocksMany { from_height: 1, max: 1000 }, 0));
+    assert_eq!(many.len(), 64);
+    for (i, b) in many.iter().enumerate() {
+        assert_eq!(b.header.block_number, 1 + i as u64);
+    }
+    // A smaller max is respected; 0 still sends one block; past the tip sends none.
+    assert_eq!(blocks_of(crate::net::serve_sync(&c, &Msg::GetBlocksMany { from_height: 1, max: 5 }, 0)).len(), 5);
+    assert_eq!(blocks_of(crate::net::serve_sync(&c, &Msg::GetBlocksMany { from_height: 1, max: 0 }, 0)).len(), 1);
+    assert!(blocks_of(crate::net::serve_sync(&c, &Msg::GetBlocksMany { from_height: 71, max: 64 }, 0)).is_empty());
+    // The last stretch: only what exists (tip is height 70).
+    assert_eq!(blocks_of(crate::net::serve_sync(&c, &Msg::GetBlocksMany { from_height: 60, max: 64 }, 0)).len(), 11);
+    // It survives the wire, and the reply fits a frame.
+    let f = encode_frame(&Msg::GetBlocksMany { from_height: 9, max: 64 }).unwrap();
+    match decode_frame(&f).unwrap().0 {
+        Msg::GetBlocksMany { from_height, max } => assert_eq!((from_height, max), (9, 64)),
+        other => panic!("{other:?}"),
+    }
+    encode_frame(&Msg::Blocks(many)).unwrap();
+}
+
+#[test]
 fn claim_message_round_trips_on_the_wire() {
     let w = world();
     let claim = voucher_for(&w, owner_of_keys(&w.alice), 1);
