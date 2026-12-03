@@ -10,6 +10,8 @@ It is **transparent: no trusted setup, no ceremony, no toxic waste.** Nobody can
 proofs by knowing setup randomness, because there is none. The Groth16/BN254 backend and the
 `ceremony` subcommands were removed in v0.8.
 
+**Whitepaper:** [docs/latens-whitepaper.pdf](docs/latens-whitepaper.pdf) (also at https://latensnetwork.com/latens-whitepaper.pdf)
+
 > **This is NOT production-ready.** It has never been audited. See "What still blocks a real launch" below.
 
 ## Easiest way to try it (no Tor/I2P knowledge needed)
