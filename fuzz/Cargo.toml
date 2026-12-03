@@ -1,0 +1,33 @@
+[package]
+name = "latens-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.latens]
+path = ".."
+features = ["fuzzing"]
+
+# Keep this crate out of any parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "apply_block"
+path = "fuzz_targets/apply_block.rs"
+test = false
+doc = false
+bench = false
