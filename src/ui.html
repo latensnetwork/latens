@@ -130,7 +130,7 @@ footer { margin-top: 26px; }
     <ul class="nets" id="nets" aria-label="Network connections"></ul>
   </header>
   <p class="status" id="status" role="status"></p>
-  <p class="testnet" role="note">This is a test network. These coins have no value.</p>
+  <p class="testnet" role="note">Mainnet Beta (unaudited). Payments are final. Only use what you can afford to lose.</p>
 
   <section class="balance" aria-labelledby="bal-h">
     <h2 id="bal-h">Your balance</h2>
@@ -248,8 +248,8 @@ footer { margin-top: 26px; }
     <div class="row" style="margin-top:0"><button class="btn primary" id="cl-go" type="button">Claim</button></div>
     <p class="result" id="cl-msg" role="status" hidden></p>
 
-    <h3 style="margin-top:28px">Get test coins</h3>
-    <p class="note" id="get-note">Latens is a test network, so there is nothing to buy. The person running the network can send you coins. Send them this request:</p>
+    <h3 style="margin-top:28px">Buy or receive LTNS</h3>
+    <p class="note" id="get-note">Buy LTNS with SOL at https://buy.latensnetwork.com/ (use your address from the Receive tab), or ask someone who has LTNS to send you some. Send them this request:</p>
     <div class="field" style="margin-top:12px">
       <label for="request" class="sr">Request message</label>
       <textarea id="request" rows="5" readonly></textarea>
@@ -380,7 +380,7 @@ footer { margin-top: 26px; }
       S.balance = j.balance; S.job = j.job; S.address = j.address; S.host = j.host;
       renderNets(j.networks || []); renderBalance(); renderResult();
       $("myaddr").textContent = j.address;
-      $("request").value = "Hi! Could you send some test LTNS to my Latens address?\n\n" + j.address;
+      $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + j.address;
       if (j.host) $("get-note").textContent = "This computer holds the network's treasury wallet, so you are the one who hands out coins. Use the Send tab with your friend's address. To ask someone else for coins, send them this request:";
       renderAnswer(j.ai || {});
       if (j.log) $("log").textContent = j.log;

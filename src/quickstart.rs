@@ -510,7 +510,7 @@ fn join(args: &[String]) {
     let netdir = base.join("network");
     let data = base.join("latens-data");
     std::fs::create_dir_all(&data).ok();
-    println!("=== Latens (experimental test network, coins have no value) ===\n");
+    println!("=== Latens Mainnet Beta (unaudited; payments are final) ===\n");
     let genesis = netdir.join("genesis.json");
     if !genesis.exists() {
         fail("network/genesis.json is missing. Ask whoever invited you for their `network` folder and put it next to this program.");
