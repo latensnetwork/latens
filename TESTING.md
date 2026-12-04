@@ -5,7 +5,7 @@ page was run by the project itself. No outside party has checked it. Nothing her
 promise that the software is free of bugs; it is a record of what was done, so you can
 judge it and repeat it.
 
-Last updated: December 3, 2026 (v0.9.6).
+Last updated: December 4, 2026 (v0.9.6).
 
 ## 1. Automated tests
 
@@ -91,14 +91,19 @@ These were reviews of our own code, written up as we went. They are not an outsi
   `invariant ok: true`. The command is in the README (`latens supply`).
 - A fresh v0.9.6 wallet on a Mac downloaded and verified the whole chain in about 2
   minutes, through I2P.
+- The Windows download connects over Tor only (it leaves out the I2P program, which Windows
+  antivirus programs flag). On December 3, 2026 it was downloaded from the project website to a
+  Windows 10/11 PC, unzipped, started with `Start Latens.bat`, and synced to the live chain in a few
+  minutes (block 3,602). This was one run on one machine; the sync time was not measured precisely,
+  and antivirus behavior on other PCs may differ.
 
 ## 5. What has not been done yet
 
 - No independent security audit. A package of the full source is ready to give to an
   auditor.
 - A long, logged fuzz run on the current code.
-- Hands-on testing of the Windows and Linux downloads. They are built automatically by
-  GitHub, and only the Mac download has been tested by hand.
+- Hands-on testing of the Linux download. It is built automatically by GitHub; only the Mac
+  and Windows downloads have been tested by hand.
 - The three validators are run by one operator, so the network is centralized for now.
 
 ## Found a problem?
