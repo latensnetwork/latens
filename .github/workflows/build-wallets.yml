@@ -88,27 +88,20 @@ jobs:
           echo "$OUT" | grep -E "chain_id|circuit fingerprint"
           echo "$OUT" | grep -q "circuit fingerprint $FP"
           echo "$OUT" | grep -q "chain_id latens-mainnet-beta-1"
-      - name: Download Tor, i2pd and yggstack
+      - name: Download Tor (no i2pd or yggstack on Windows)
         run: |
           T=$(cygpath -u "$RUNNER_TEMP")
           f=tor-expert-bundle-windows-x86_64-$TOR_V.tar.gz
           curl -fsSL -o "$T/$f" "https://dist.torproject.org/torbrowser/$TOR_V/$f" \
             || curl -fsSL -o "$T/$f" "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_V/$f"
-          curl -fsSL -o "$T/i2pd.zip" "https://github.com/PurpleI2P/i2pd/releases/download/$I2PD_V/i2pd_${I2PD_V}_win64_mingw.zip"
-          curl -fsSL -o "$T/i2pd-src.tar.gz" "https://github.com/PurpleI2P/i2pd/archive/refs/tags/$I2PD_V.tar.gz"
-          curl -fsSL -o "$T/yggstack.exe" "https://github.com/yggdrasil-network/yggstack/releases/download/$YGG_V/yggstack-windows-amd64.exe"
       - name: Assemble the Windows package
         run: |
           VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          T=$(cygpath -u "$RUNNER_TEMP"); W="$T/w"; L="$W/Latens"; mkdir -p "$L/network" "$L/i2p" "$L/yggdrasil" "$W/certs" "$W/i2pwin"
+          T=$(cygpath -u "$RUNNER_TEMP"); W="$T/w"; L="$W/Latens"; mkdir -p "$L/network"
           tar -xzf "$T/tor-expert-bundle-windows-x86_64-$TOR_V.tar.gz" -C "$L"; rm -rf "$L/debug"
           cp target/release/latens.exe "$L/"
-          7z e -y -o"$(cygpath -w "$W/i2pwin")" "$(cygpath -w "$T/i2pd.zip")" i2pd.exe -r > /dev/null
-          cp "$W/i2pwin/i2pd.exe" "$L/i2p/i2pd.exe"
-          tar -xzf "$T/i2pd-src.tar.gz" -C "$W/certs" --strip-components=2 "i2pd-$I2PD_V/contrib/certificates"
-          cp -r "$W/certs/certificates" "$L/i2p/"
-          cp "$T/yggstack.exe" "$L/yggdrasil/yggstack.exe"
-          cp "packaging/launchers/Start Latens.bat" "packaging/launchers/Host Network.bat" packaging/README-FIRST.txt LICENSE-MIT LICENSE-APACHE COPYRIGHT "$L/"
+          cp "packaging/launchers/Start Latens.bat" LICENSE-MIT LICENSE-APACHE COPYRIGHT "$L/"
+          cp packaging/README-FIRST-windows.txt "$L/README-FIRST.txt"
           cp network-mainnet/genesis.json network-mainnet/peers.txt "$L/network/"
           (cd "$W" && 7z a -tzip -mx=9 "$(cygpath -w "$GITHUB_WORKSPACE")\\Latens-v$VER-windows-x64.zip" Latens > /dev/null)
       - name: Secret scan
@@ -117,7 +110,10 @@ jobs:
           HIT=$(echo "$LIST" | grep -E "$BADRE" || true)
           NET=$(echo "$LIST" | grep -E '^Latens/network/' | grep -vE '^Latens/network/(genesis\.json|peers\.txt)?$' || true)
           if [ -n "$HIT$NET" ]; then echo "STOP: secret-like files:"; echo "$HIT"; echo "$NET"; exit 1; fi
-          echo "Secret scan passed."; ls -lh Latens-*.zip
+          echo "Secret scan passed."
+          I2P=$(echo "$LIST" | grep -iE 'i2pd|yggstack|(^|/)(i2p|yggdrasil)(/|$)' || true)
+          if [ -n "$I2P" ]; then echo "STOP: the Windows package must not contain i2pd or yggstack:"; echo "$I2P"; exit 1; fi
+          echo "No i2pd or yggstack in the Windows package."; ls -lh Latens-*.zip
       - uses: actions/upload-artifact@v4
         with:
           name: latens-windows
