@@ -1,0 +1,267 @@
+Latens v0.9.6 - automated tests and fuzzing log
+Run on the maintainer's Mac (Apple Silicon) on December 5, 2026, by "Run Audit Checks.command" in the repository.
+Times in the log are the Mac's local time (US Central). The script shows only the last lines of each step, so
+the log is shortened, not complete. The path of the maintainer's home folder was replaced by <repo>.
+Result: 126 tests passed; 3 plain fuzz tests passed (200,000 rounds each); real fuzzers ran 10 minutes per
+target with no crash and no saved crash file. The fuzz harness skips the zero-knowledge proof check (see TESTING.md).
+------------------------------------------------------------------------------------------------------------
+
+== STARTED  (00:57:07)
+cargo 1.99.1 (5f94df478 2026-08-27)
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+
+== STEP 1/4: build + all tests  (00:57:07)
+warning: function `run_tied_output` is never used
+   --> src/managed_net.rs:175:8
+    |
+175 | pub fn run_tied_output(cmd: &mut Command) -> io::Result<std::process::O...
+    |        ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `latens` (bin "latens" test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.14s
+     Running unittests src/lib.rs (target/release/deps/latens-d36dcb8c98643e19)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/release/deps/latens-2818978d89712129)
+
+running 126 tests
+test ai::tests::model_names_are_validated ... ok
+test ai::tests::think_blocks_only_removed_when_closed_or_trailing ... ok
+test ai::tests::only_loopback_addresses_are_accepted ... ok
+test ai::tests::request_json_is_escaped ... ok
+test ai::tests::guard_blocks_keys_and_addresses_but_not_normal_questions ... ok
+test clearnet::tests::only_sync_requests_are_allowed_on_clearnet ... ok
+test keystore::tests::empty_passphrase_is_refused_when_sealing ... ok
+test clearnet::tests::clearnet_parsing_is_ip_literal_and_public_only ... ok
+test ai::tests::json_reader_accepts_spaces_and_ignores_look_alikes_inside_strings ... ok
+test ai::tests::errors_are_in_plain_words ... ok
+test ai::tests::parses_plain_and_chunked_responses_and_strips_thinking ... ok
+test keystore::tests::hostile_settings_are_refused_before_any_work ... ok
+test keystore::tests::two_seals_of_the_same_key_differ ... ok
+test lan::tests::group_is_organization_local_scope ... ok
+test lan::tests::only_lan_sources_are_accepted ... ok
+test keystore::tests::round_trip_and_format ... ok
+test keystore::tests::wrong_passphrase_is_refused_with_the_same_message_as_damage ... ok
+test net::tests::announced_but_unsent_frame_is_rejected ... ok
+test keystore::tests::every_kind_of_tampering_is_caught ... ok
+test net::tests::dandelion_decisions ... ok
+test net::tests::cover_traffic_is_the_same_size_as_a_tx ... ok
+test net::tests::frames_round_trip_and_pad ... ok
+test net::tests::incremental_read_roundtrip ... ok
+test net::tests::malformed_frames_are_rejected ... ok
+test net::tests::onion_parsing_is_strict ... ok
+test net::tests::seen_set_is_bounded_and_dedupes ... ok
+test net::tests::token_bucket_limits_bursts ... ok
+test keystore::tests::protect_file_refuses_junk_and_never_overwrites_a_backup ... ok
+test net::tests::hidden_service_hostname_file_is_validated ... ok
+test tests::ble_chunks_round_trip_through_padded_frames ... ok
+test tests::ble_reassembler_rejects_bad_input ... ok
+test keystore::tests::protect_file_keeps_a_backup_and_the_new_file_opens ... ok
+test tests::burn_is_43_percent_and_never_overflows ... ok
+test tests::claim_constants_and_tranche_maths ... ok
+test tests::claim_message_round_trips_on_the_wire ... ok
+test tests::bad_evidence_is_rejected ... ok
+test tests::batch_block_request_returns_many_blocks_and_the_old_request_still_returns_two ... ok
+test tests::block_with_bad_or_tampered_claims_is_rejected ... ok
+test tests::claim_rejects_forged_reused_and_misdirected_vouchers ... ok
+test tests::connectivity_detects_offline_and_recovers ... ok
+test tests::claim_unlocks_in_weekly_tranches_over_28_days ... ok
+test tests::claims_are_rewound_by_a_reorg ... ok
+test tests::consensus_rejects_supply_tampering ... ok
+test tests::equal_length_forks_converge_on_the_earlier_slot ... ok
+test tests::evidence_on_chain_jails_the_offender_and_reassigns_its_slots ... ok
+test tests::equivocation_is_detected_with_valid_signatures_only ... ok
+test tests::evidence_survives_the_wire_and_slot_guard_persists ... ok
+test tests::failed_reorg_leaves_the_chain_untouched ... ok
+test tests::fees_are_burned_and_rewarded_with_exact_accounting ... ok
+test tests::founder_tranches_are_minted_to_the_founder_only_when_due ... ok
+test tests::founder_vesting_has_a_12_month_cliff_then_8_quarterly_tranches ... ok
+test tests::finality_depth_and_checkpoints_block_deep_forks ... ok
+test tests::a_nearly_full_note_tree_never_stops_block_production ... ok
+test lan::tests::lan_round_trip_over_real_multicast ... ok
+test tests::genesis_file_round_trip ... ok
+test tests::genesis_must_allocate_exactly_950k ... ok
+test tests::genesis_notes_are_public_and_recomputable ... ok
+test tests::hybrid_e2e::clearnet_listener_is_sync_only_and_lags_the_tip ... ok
+test tests::fuzz_decode_frame_never_panics ... ok
+test tests::hybrid_e2e::hybrid_sync_uses_clearnet_for_bulk_and_overlay_for_the_tip ... ok
+test tests::hybrid_e2e::wallet_reorgs_onto_a_longer_overlay_branch ... ok
+test tests::hybrid_e2e::lying_clearnet_peer_is_benched_and_sync_still_lands_on_the_overlay_chain ... ok
+test keystore::tests::default_cost_round_trip ... ok
+test tests::isolated_validator_rejoins_the_majority_after_a_long_partition ... ok
+test tests::key_files_are_private_and_not_overwritten ... ok
+test tests::ltns_amount_parsing ... ok
+test tests::managed_i2p_b32_address_matches_i2pd ... ok
+test tests::managed_i2pd_is_socks_only_on_loopback ... ok
+test tests::managed_tor_config_is_loopback_owned_and_publishes_the_onion ... ok
+test tests::managed_yggdrasil_config_is_outbound_only ... ok
+test tests::junk_reorg_branch_is_refused_before_any_rewind ... ok
+test tests::mint_rho_is_disjoint_from_output_rho ... ok
+test tests::payment_id_and_request_parsing ... ok
+test tests::many_blocks_keep_the_public_supply_invariant ... ok
+test tests::protected_key_file_opens_only_with_its_passphrase ... ok
+test tests::quickstart_transport_args_and_peer_merge ... ok
+test tests::relay_store_dedups_limits_hops_and_expires ... ok
+test net::tests::bouncer_groups_ipv6_by_64_and_stays_bounded ... ok
+test tests::release_schedule_is_quarterly_and_capped ... ok
+test tests::reorg_adopts_strictly_longer_branch_and_returns_orphans ... ok
+test tests::reorg_rewinds_jail_state ... ok
+test tests::signatures_from_another_chain_never_count_here ... ok
+test tests::slot_schedule_keeps_chain_alive_and_rejects_bad_blocks ... ok
+test tests::socks5_probe_sends_ipv6_literals_as_atyp4 ... ok
+test tests::supply_constants ... ok
+test tests::three_offenses_remove_a_validator_permanently ... ok
+test tests::vault_releases_each_quarter_with_catch_up_and_never_past_cap ... ok
+test tests::viewing_key_text_round_trip_and_rejects_junk ... ok
+test tests::wallet_defaults_to_i2p_and_tor_only_but_nodes_keep_yggdrasil ... ok
+test transport::tests::clearnet_is_rejected ... ok
+test transport::tests::disabled_tiers_are_dropped ... ok
+test transport::tests::failing_tier_falls_through_to_the_next ... ok
+test transport::tests::fanout_bridges_every_tier ... ok
+test transport::tests::i2p_parsing_is_strict ... ok
+test transport::tests::if_inet6_parsing_finds_yggdrasil ... ok
+test transport::tests::peer_addr_classifies_and_canonicalises ... ok
+test transport::tests::peers_are_ordered_i2p_then_yggdrasil_then_tor ... ok
+test transport::tests::yggdrasil_parsing_only_accepts_200_slash_7 ... ok
+test transport::tests::yggdrasil_refuses_without_a_local_200_address ... ok
+test ui::tests::claim_codes_and_messages ... ok
+test ui::tests::claim_website_address_and_puzzle ... ok
+test ui::tests::constant_time_compare ... ok
+test ui::tests::decimals_and_addresses ... ok
+test ui::tests::form_decoding ... ok
+test ui::tests::json_escaping_blocks_markup ... ok
+test ui::tests::reads_the_wallet_status_line ... ok
+test ui::tests::references_follow_the_wallet_rule ... ok
+test ui::tests::send_messages ... ok
+test ui::tests::tool_output_is_summarised_in_words ... ok
+test zk::tests::hash_is_not_symmetric ... ok
+test zk::tests::honest_spend_satisfies_the_circuit ... ok
+test zk::tests::inflation_is_rejected ... ok
+test tests::claims_stop_at_10000_and_never_overspend_the_pool ... ok
+test zk::tests::non_canonical_field_bytes_rejected ... ok
+test zk::tests::note_not_in_tree_is_rejected ... ok
+test tests::relay_store_is_bounded_and_drains_for_submission ... ok
+test zk::tests::output_rho_is_bound_to_the_first_nullifier ... ok
+test tests::fuzz_apply_block_from_mangled_network_bytes ... ok
+test zk::tests::zero_value_input_needs_no_membership ... ok
+test zk::tests::wrong_public_values_are_rejected ... ok
+test tests::pending_offline_sends_are_excluded_from_balance ... ok
+test tests::invoice_viewkey_and_receipts_end_to_end ... ok
+test zk::tests::keys_are_deterministic ... ok
+test zk::tests::real_proof_round_trip_and_tamper ... ok
+test tests::e2e_shielded_spend_and_spending_minted_notes ... ok
+test tests::fuzz_apply_block_from_a_lying_proposer ... ok
+
+test result: ok. 126 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.36s
+
+   Doc-tests latens
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+== STEP 2/4: plain fuzz tests, 200k rounds each  (00:57:18)
+warning: function `run_tied_output` is never used
+   --> src/managed_net.rs:175:8
+    |
+175 | pub fn run_tied_output(cmd: &mut Command) -> io::Result<std::process::O...
+    |        ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `latens` (bin "latens" test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running unittests src/lib.rs (target/release/deps/latens-d36dcb8c98643e19)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/release/deps/latens-2818978d89712129)
+
+running 3 tests
+fuzz seed = 1 (re-run a failure with LATENS_FUZZ_SEED=1)
+fuzz seed = 1 (re-run a failure with LATENS_FUZZ_SEED=1)
+fuzz seed = 1 (re-run a failure with LATENS_FUZZ_SEED=1)
+test tests::fuzz_decode_frame_never_panics ... ok
+test tests::fuzz_apply_block_from_a_lying_proposer has been running for over 60 seconds
+test tests::fuzz_apply_block_from_mangled_network_bytes has been running for over 60 seconds
+177131 mangled frames still parsed as a block; none was wrongly accepted
+test tests::fuzz_apply_block_from_mangled_network_bytes ... ok
+test tests::fuzz_apply_block_from_a_lying_proposer ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out; finished in 320.84s
+
+
+== STEP 3/4: install nightly Rust + cargo-fuzz (one time)  (01:02:39)
+info: syncing channel updates for nightly-aarch64-apple-darwin
+
+  nightly-aarch64-apple-darwin unchanged - rustc 1.102.0-nightly (61893d563 2026-12-04)
+
+info: checking for self-update (current version: 1.29.3)
+
+== STEP 4/4: cargo fuzz, 10 minutes per target  (01:02:39)
+
+== fuzzing decode_frame  (01:02:39)
+    Finished `release` profile [optimized + partial debuginfo] target(s) in 0.05s
+    Finished `release` profile [optimized + partial debuginfo] target(s) in 0.03s
+     Running `fuzz/target/aarch64-apple-darwin/release/decode_frame -artifact_prefix=<repo>/fuzz/artifacts/decode_frame/ -max_total_time=600 -print_final_stats=1 <repo>/fuzz/corpus/decode_frame`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2484376803
+INFO: Loaded 1 modules   (164372 inline 8-bit counters): 164372 [0x1054e1d20, 0x105509f34), 
+INFO: Loaded 1 PC tables (164372 PCs): 164372 [0x105509f38,0x10578c078), 
+INFO:        6 files found in <repo>/fuzz/corpus/decode_frame
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 4096 bytes
+INFO: seed corpus: files: 6 min: 1b max: 8b total: 25b rss: 57Mb
+#7	INITED cov: 53 ft: 53 corp: 6/25b exec/s: 0 rss: 58Mb
+#42742672	DONE   cov: 53 ft: 53 corp: 6/25b lim: 4096 exec/s: 71119 rss: 553Mb
+Done 42742672 runs in 601 second(s)
+stat::number_of_executed_units: 42742672
+stat::average_exec_per_sec:     71119
+stat::new_units_added:          0
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              553
+-- decode_frame exit code: 0
+
+== fuzzing apply_block  (01:12:41)
+    Finished `release` profile [optimized + partial debuginfo] target(s) in 0.19s
+    Finished `release` profile [optimized + partial debuginfo] target(s) in 0.03s
+     Running `fuzz/target/aarch64-apple-darwin/release/apply_block -artifact_prefix=<repo>/fuzz/artifacts/apply_block/ -max_total_time=600 -print_final_stats=1 <repo>/fuzz/corpus/apply_block`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 3086354698
+INFO: Loaded 1 modules   (164372 inline 8-bit counters): 164372 [0x1030a5d20, 0x1030cdf34), 
+INFO: Loaded 1 PC tables (164372 PCs): 164372 [0x1030cdf38,0x103350078), 
+INFO:      391 files found in <repo>/fuzz/corpus/apply_block
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 4096 bytes
+INFO: seed corpus: files: 391 min: 1b max: 392b total: 3434b rss: 58Mb
+#393	INITED cov: 2773 ft: 5323 corp: 273/2641b exec/s: 0 rss: 114Mb
+#3470137	DONE   cov: 2777 ft: 5340 corp: 280/2684b lim: 4096 exec/s: 5773 rss: 346Mb
+###### Recommended dictionary. ######
+"c\000" # Uses: 300638
+"\001\000\000\000\000\000@\000" # Uses: 16979
+###### End of recommended dictionary. ######
+Done 3470137 runs in 601 second(s)
+stat::number_of_executed_units: 3470137
+stat::average_exec_per_sec:     5773
+stat::new_units_added:          29
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              346
+-- apply_block exit code: 0
+fuzz/artifacts/apply_block/:
+total 0
+drwxr-xr-x  2 user  staff   64 Nov 24 11:58 .
+drwxr-xr-x  4 user  staff  128 Nov 23 15:43 ..
+
+fuzz/artifacts/decode_frame/:
+total 0
+drwxr-xr-x  2 user  staff   64 Nov 23 15:24 .
+drwxr-xr-x  4 user  staff  128 Nov 23 15:43 ..
+
+== FINISHED  (01:22:43)
+AUDIT-DONE
