@@ -11,6 +11,11 @@ env:
   TOR_V: "16.0.1"
   I2PD_V: "3.0.0"
   YGG_V: "1.0.6"
+  # SHA-256 pins for downloaded programs. Empty = the build only RECORDS the hash (see third-party-*.txt on the release).
+  TOR_SHA_LINUX: ""
+  TOR_SHA_WINDOWS: ""
+  YGG_SHA_LINUX: ""
+  I2PD_SRC_SHA: ""
   FP: 3c9652832311768d839be91ec95e414e45f6dfe13265e205bfa9bd83d8bcdd33
   GENESIS_SHA: 058768a2cc925881a92110d041827d006a1e951d88fe5c0b060dca1d518611cd
   BADRE: '(^|/)(host-secrets|latens-data|network-secrets)(/|$)|\.(key|wallet|pem|plain-backup)$|(^|/)(signed_slot|yggdrasil\.json|i2p-host\.dat|swap\.env|\.env)$'
@@ -29,7 +34,7 @@ jobs:
           sudo apt-get install -y -qq libjitterentropy-dev || sudo apt-get install -y -qq libjitterentropy3-dev || echo "no jitterentropy package (not needed on this Ubuntu)"
           rustup target add x86_64-unknown-linux-musl
       - name: Build latens (static Linux)
-        run: cargo build --release --target x86_64-unknown-linux-musl
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - name: Fingerprint and chain check
         run: |
           OUT=$(target/x86_64-unknown-linux-musl/release/latens genesis-check --genesis network-mainnet/genesis.json 2>&1)
@@ -44,6 +49,11 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/$f" "https://dist.torproject.org/torbrowser/$TOR_V/$f" \
             || curl -fsSL -o "$RUNNER_TEMP/$f" "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_V/$f"
           curl -fsSL -o "$RUNNER_TEMP/yggstack" "https://github.com/yggdrasil-network/yggstack/releases/download/$YGG_V/yggstack-linux-amd64-static"
+          export THIRD_PARTY_LOG="$GITHUB_WORKSPACE/third-party-linux.txt"
+          echo "# Programs downloaded from other projects for the Linux package (SHA-256 as the build saw them)" > "$THIRD_PARTY_LOG"
+          bash packaging/check_download.sh "$RUNNER_TEMP/$f" "tor-expert-bundle-$TOR_V" "$TOR_SHA_LINUX"
+          bash packaging/check_download.sh "$RUNNER_TEMP/yggstack" "yggstack-$YGG_V" "$YGG_SHA_LINUX"
+          bash packaging/check_download.sh "$RUNNER_TEMP/nets/i2pd-$I2PD_V-src.tar.gz" "i2pd-$I2PD_V-source" "$I2PD_SRC_SHA"
       - name: Assemble the Linux package
         run: |
           VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -67,7 +77,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: latens-linux
-          path: Latens-*-linux-x64.zip
+          path: |
+            Latens-*-linux-x64.zip
+            third-party-linux.txt
 
   windows:
     runs-on: windows-latest
@@ -81,7 +93,7 @@ jobs:
       - name: Genesis is the mainnet one
         run: echo "$GENESIS_SHA  network-mainnet/genesis.json" | sha256sum -c -
       - name: Build latens.exe
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Fingerprint and chain check
         run: |
           OUT=$(target/release/latens.exe genesis-check --genesis network-mainnet/genesis.json 2>&1)
@@ -94,6 +106,9 @@ jobs:
           f=tor-expert-bundle-windows-x86_64-$TOR_V.tar.gz
           curl -fsSL -o "$T/$f" "https://dist.torproject.org/torbrowser/$TOR_V/$f" \
             || curl -fsSL -o "$T/$f" "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_V/$f"
+          export THIRD_PARTY_LOG="$GITHUB_WORKSPACE/third-party-windows.txt"
+          echo "# Programs downloaded from other projects for the Windows package (SHA-256 as the build saw them)" > "$THIRD_PARTY_LOG"
+          bash packaging/check_download.sh "$T/$f" "tor-expert-bundle-$TOR_V" "$TOR_SHA_WINDOWS"
       - name: Assemble the Windows package
         run: |
           VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -117,7 +132,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: latens-windows
-          path: Latens-*-windows-x64.zip
+          path: |
+            Latens-*-windows-x64.zip
+            third-party-windows.txt
 
   draft-release:
     needs: [linux, windows]
@@ -138,4 +155,4 @@ jobs:
           gh release create "v$VER-mainnet-beta" --draft --target "$GITHUB_SHA" \
             --title "Latens v$VER Mainnet Beta (unaudited)" \
             --notes "DRAFT. Windows and Linux built by GitHub Actions; add the macOS zip and the combined SHA256SUMS.txt before publishing." \
-            Latens-*.zip SHA256SUMS-windows-linux.txt genesis.json
+            Latens-*.zip SHA256SUMS-windows-linux.txt genesis.json third-party-*.txt
