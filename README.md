@@ -49,6 +49,8 @@ cargo test --release
 
 What was tested, how, and what has *not* been done yet: [TESTING.md](TESTING.md).
 
+How to check the downloads (signed checksums, what is inside each zip, building it yourself): [docs/VERIFY.md](docs/VERIFY.md).
+
 v0.9.6 (the Latens release) builds with `cargo build --release`, and `cargo test --release`
 passes all tests with the circuit fingerprint `3c965283...dd33` (Nov 25, 2026: note tree depth 32; was `ffbeabd2...2f3c`).
 See CHANGES-RENAME.md. A live devnet run exercised every tier. Every node and wallet derives the Halo2 parameters and keys at startup (a few seconds) and
