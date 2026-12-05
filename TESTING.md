@@ -5,7 +5,7 @@ page was run by the project itself. No outside party has checked it. Nothing her
 promise that the software is free of bugs; it is a record of what was done, so you can
 judge it and repeat it.
 
-Last updated: December 4, 2026 (v0.9.6).
+Last updated: December 5, 2026 (v0.9.6).
 
 ## 1. Automated tests
 
@@ -37,24 +37,26 @@ There are two fuzz targets in [`fuzz/`](fuzz/), run with `cargo-fuzz` (libFuzzer
 
 What was done:
 
-- The fuzzers were run on November 23 and 24, 2026, on the maintainer's Mac.
-- **No failing input was found.** The `fuzz/artifacts/` folder, where cargo-fuzz saves
-  crashes, is empty.
-- The inputs libFuzzer kept as interesting are in [`fuzz/corpus/`](fuzz/corpus/): 352
-  damaged-block inputs and 5 frame inputs.
+- The fuzzers were first run on November 23 and 24, 2026, and run again on the v0.9.6 code on
+  December 5, 2026, on the maintainer's Mac. The December 5 run: `decode_frame` for 10 minutes
+  (42,742,672 inputs) and `apply_block` for 10 minutes (3,470,137 inputs), plus the plain fuzz
+  tests at 200,000 rounds each. Log: [`docs/test-logs/`](docs/test-logs/).
+- **No failing input was found, in either run.** The `fuzz/artifacts/` folder, where cargo-fuzz
+  saves crashes, is empty.
+- The inputs libFuzzer kept as interesting are in [`fuzz/corpus/`](fuzz/corpus/): 402
+  damaged-block inputs and 6 frame inputs.
 - Lighter versions of the same checks run inside every `cargo test`: 20,000 random inputs
   for the frame decoder and 5,000 each for two kinds of damaged block. You can raise that
   with `LATENS_FUZZ_ITERS=200000 cargo test --release fuzz_ -- --nocapture`.
 
 What this does **not** tell you:
 
-- We did not record how long the fuzzers ran or how many inputs they tried, so we make no
-  claim about that.
+- The November runs were not logged, so we make no claim about their length. The December 5
+  run is logged, with the counts above.
 - The fuzz harness replaces the zero-knowledge proof check with "accept everything", so it
   exercises the block rules and the decoder, not the proof system.
-- The fuzzers were **not re-run on v0.9.6**. That release added one new network message
-  (the batched block request); the 126 tests and the lighter in-test fuzzing cover it.
-  A longer, logged fuzz run on the current code is planned.
+- Ten minutes per target is a short run. It is a sanity check, not proof that the code
+  cannot crash.
 
 Run them yourself (needs the Rust nightly toolchain; see [`fuzz/README.md`](fuzz/README.md)):
 
@@ -80,6 +82,13 @@ These were reviews of our own code, written up as we went. They are not an outsi
   claim key can move at most the 50,000 LTNS claim pool. It found one documentation error
   about where a signing key must be kept, which was corrected.
 
+- **December 5, 2026.** The red-team check script was re-run on v0.9.6: all 126 tests passed,
+  the full-size (depth 32) proof circuit was built, and a demo with real proofs verified.
+  In the demo these scripted attacks were all rejected: swapping encrypted memos, bumping a
+  fee, a validator proposing out of turn, a proposer minting 1,000,000 coins from the vault,
+  replaying a transaction, and re-applying an old block. This is a check of known attacks by
+  the project itself, not a new review. Log: [`docs/test-logs/`](docs/test-logs/).
+
 ## 4. Practice network and live checks
 
 - Before launch, a practice network ran with two validators on two different hosting
@@ -101,7 +110,7 @@ These were reviews of our own code, written up as we went. They are not an outsi
 
 - No independent security audit. A package of the full source is ready to give to an
   auditor.
-- A long, logged fuzz run on the current code.
+- A long (hours or days) fuzz run. The longest so far is 10 minutes per target.
 - Hands-on testing of the Linux download. It is built automatically by GitHub; only the Mac
   and Windows downloads have been tested by hand.
 - The three validators are run by one operator, so the network is centralized for now.
