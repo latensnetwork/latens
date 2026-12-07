@@ -7,15 +7,19 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  id-token: write       # needed to sign build attestations
+  attestations: write
 env:
   TOR_V: "16.0.1"
   I2PD_V: "3.0.0"
   YGG_V: "1.0.6"
-  # SHA-256 pins for downloaded programs. Empty = the build only RECORDS the hash (see third-party-*.txt on the release).
-  TOR_SHA_LINUX: ""
-  TOR_SHA_WINDOWS: ""
-  YGG_SHA_LINUX: ""
-  I2PD_SRC_SHA: ""
+  # SHA-256 pins for downloaded programs. A download that does not match stops the build. (Empty = record only.)
+  # Tor: matches the Tor Project's published sha256sums-signed-build.txt for 16.0.1 (checked 2026-12-06).
+  # yggstack and the i2pd source: first observed by this build (run #4, 2026-12-06); upstream publishes no signed checksum.
+  TOR_SHA_LINUX: "7039cb16060ab22e669852e55774d894b55f25ea8bd0ab7194d3478429a58725"
+  TOR_SHA_WINDOWS: "9eed3c3ff1fe43df034ce360196c9ec95472560d77ff55614d0cd5120edea27b"
+  YGG_SHA_LINUX: "b8120b0e6e7ff684e0371bee1e8da912c6033bc59f92a4727ae6d818b2fabb53"
+  I2PD_SRC_SHA: "3bebc9567658944d388c382fbec61b7bc583dfa9982028b42b96eeb354f79bd3"
   FP: 3c9652832311768d839be91ec95e414e45f6dfe13265e205bfa9bd83d8bcdd33
   GENESIS_SHA: 058768a2cc925881a92110d041827d006a1e951d88fe5c0b060dca1d518611cd
   BADRE: '(^|/)(host-secrets|latens-data|network-secrets)(/|$)|\.(key|wallet|pem|plain-backup)$|(^|/)(signed_slot|yggdrasil\.json|i2p-host\.dat|swap\.env|\.env)$'
@@ -145,6 +149,10 @@ jobs:
         with:
           path: dl
           merge-multiple: true
+      - name: Attest build provenance (Windows and Linux zips)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dl/Latens-*.zip'
       - name: SHA256SUMS and draft release
         env:
           GH_TOKEN: ${{ github.token }}

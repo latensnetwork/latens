@@ -82,6 +82,18 @@ circuit fingerprint 3c9652832311768d839be91ec95e414e45f6dfe13265e205bfa9bd83d8bc
 
 The fingerprint identifies the zero-knowledge circuit. If it matches, the program you built will agree with the network on what a valid transaction is. You can then use your own build with Tor and i2pd installed from their own websites, and skip our zip.
 
+## Programs we bundle from other projects
+
+The Windows and Linux zips include programs made by other projects: Tor, and on Linux also yggstack and i2pd. The build downloads each one and, from the next release on, stops if its SHA-256 does not match a value written down in the build file (`.github/workflows/build-wallets.yml`). Which version, and where the value comes from:
+
+| Program | Version | Where the pinned value comes from |
+|---|---|---|
+| Tor expert bundle (Linux, Windows) | 16.0.1 | Matches the Tor Project's published `sha256sums-signed-build.txt` for that version |
+| yggstack (Linux) | 1.0.6 | First seen by our build on 2026-12-06; the project publishes no signed checksum |
+| i2pd source (Linux) | 3.0.0 | First seen by our build on 2026-12-06 (GitHub's tag archive); no signed checksum published |
+
+So for Tor the value was checked against the publisher. For yggstack and i2pd it only proves that the file has not changed since we first saw it. The macOS zip is built on a Mac and is not covered by this check yet.
+
 ## What this does not give you yet
 
 - **Byte-for-byte reproducible builds.** Two builds of the same source are not guaranteed to be identical files yet, so you cannot compare your binary to ours hash for hash. This is planned.

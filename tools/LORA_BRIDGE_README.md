@@ -2,7 +2,7 @@
 
 `lora_bridge.py` joins the Latens LAN multicast group (239.255.79.83:9736) to a Reticulum (RNS) LoRa
 link, so small relay frames can hop between two Latens networks over radio when the internet is not
-available. It changes no consensus rules and no circuit (fingerprint ffbeabd2...2f3c is unaffected).
+available. It changes no consensus rules and no circuit (fingerprint 3c965283...dd33 is unaffected).
 
 Status
 - `python3 lora_bridge.py --selftest` passes (frame helpers, chunking and reassembly, two bridges joined
