@@ -4,7 +4,7 @@ A small Python script that lets an AI agent (or you) check a balance and make **
 
 > **Unaudited beta.** Latens Mainnet Beta has had no outside audit, and neither has this script. Only put coins in the agent's wallet that you can afford to lose.
 
-Tested on mainnet on 2026-12-08: a fresh agent wallet was funded, then paid 0.1 LTNS back; both payments were mined and the balances matched to the last digit.
+Tested on mainnet on 2026-12-08, both from the command line and through the local HTTP API: every payment was mined and the balances matched to the last digit. See [TEST-RESULTS.md](TEST-RESULTS.md).
 
 ## What you need
 
@@ -68,6 +68,41 @@ The result is one line of JSON on stdout, for the agent to read:
 
 **What it is not:** a sandbox. An agent that can run its own shell commands or read files can read the wallet key (and its passphrase) and spend without this script. Give the agent this script as its only tool for payments, not general shell access.
 
+## Local HTTP API (optional): `latens_api.py`
+
+For agents that speak HTTP instead of running commands. It runs on your own computer only (127.0.0.1) and calls `agent_payment.py` underneath, so every safeguard above still applies. It needs FastAPI:
+
+```
+python3 -m pip install --user fastapi uvicorn
+python3 -m uvicorn latens_api:app --host 127.0.0.1 --port 8000
+```
+
+Every request needs `Authorization: Bearer <token>`; the token is created once in `api_token.txt` (owner-only). Treat it like a password.
+
+```
+curl -s -H "Authorization: Bearer $(cat api_token.txt)" http://127.0.0.1:8000/balance
+curl -s -X POST http://127.0.0.1:8000/send -H "Authorization: Bearer $(cat api_token.txt)" \
+     -H "Content-Type: application/json" -d '{"to_address": "<128 hex>", "amount": 0.05, "ref": "order-17"}'
+```
+
+| HTTP | Meaning |
+|---|---|
+| 200 | Sent (`submitted`), or `already_sent` for a retry of the same ref (same tx hash, nothing new sent) |
+| 202 | Not confirmed (queued offline, timed out, or result unknown). **Do not pay again**; check `/balance` later |
+| 400 | Bad request (address, amount, ref) |
+| 401 / 403 | Missing or wrong token / not a local request |
+| 409 | `ref_conflict`: that ref was already used for a different address or amount; use a new ref |
+| 429 | Daily limit reached (default 5000 LTNS per 24 h, `LATENS_API_DAILY_LIMIT`) |
+| 502 / 503 | Nothing was started (safe to retry) / wallet busy or sends paused; see `Retry-After` |
+
+Amounts must be plain decimals (`0.05` or `"0.05"`); `true`, exponents and non-ASCII digits are refused. Run one worker only. A web page cannot use the API: it needs the token, and requests whose `Host` is not 127.0.0.1/localhost are refused.
+
+**Run it in the background on macOS:** `install-agent-api.command` moves the agent wallet, its records and the token into `~/LatensAgent` (one copy only, so nothing can pay twice) and starts the API as a login item that restarts if it crashes. Stop it with:
+
+```
+launchctl bootout gui/$(id -u)/com.latensnetwork.agent-api
+```
+
 ## Rules for the agent (important)
 
 An AI agent can be tricked by text it reads (a web page, an email, an "invoice") into paying an attacker. The script's limits reduce the damage; they cannot tell a real payee from a fake one. So:
@@ -81,7 +116,7 @@ An AI agent can be tricked by text it reads (a web page, an email, an "invoice")
 
 ## Files it creates (never commit or share these)
 
-`agent-wallet.dat` (the key), `agent-wallet.sent` (payment secrets), `agent-wallet.outbox`, `agent-wallet.chain`, `agent-wallet.lock`, `agent_payments.jsonl`, `agent_payment.log`, all with owner-only permissions. The included `.gitignore` covers them. Never ship a wallet file next to the script.
+`agent-wallet.dat` (the key), `agent-wallet.sent` (payment secrets), `agent-wallet.outbox`, `agent-wallet.chain`, `agent-wallet.lock`, `agent_payments.jsonl`, `agent_payment.log`, and for the API `api_token.txt` and `agent_payment.conf`, all with owner-only permissions. The included `.gitignore` covers them. Never ship a wallet file next to the script.
 
 ## License
 
