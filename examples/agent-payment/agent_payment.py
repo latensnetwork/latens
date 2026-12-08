@@ -11,7 +11,12 @@ Commands
     balance                          sync and print the balance (the first run downloads the chain: ~5 min over Tor)
     send --to ADDR --amount X --ref ID [--wait-mined SECS]
                                      pay. --ref is required and is the idempotency key: a ref is never paid twice
-    clear-ref ID                     HUMAN ONLY (needs a terminal): allow a ref to be used again after you checked
+    send --pay INVOICE               pay an invoice from another agent (address, amount and ref come from it)
+    invoice --amount X [--label L]   make an invoice for THIS wallet (fresh random id, recorded in <wallet>.invoices)
+    received [--invoice ID]          payments this wallet received. With --invoice (an id this wallet issued):
+                                     "paid" = the invoiced amount arrived, "paid_final" = it is final (64+ blocks).
+                                     Deliver only when paid_final is true.
+    clear-ref ID                    HUMAN ONLY (needs a terminal): allow a ref to be used again after you checked
                                      that its payment did not go through
 
 Safety
@@ -49,6 +54,7 @@ PEER_RES = (re.compile(r"^[a-z2-7]{56}\.onion(:\d{1,5})?$"),
             re.compile(r"^[a-z2-7]{52,60}\.b32\.i2p(:\d{1,5})?$"),
             re.compile(r"^\[[0-9a-fA-F:]{2,39}\](:\d{1,5})?$"))
 ENC_PREFIX = "latens-wallet-enc1:"
+REQUEST_PREFIX = "latens:"              # payment request / invoice format of the CLI (receipt.rs)
 TOR_PORTS = (9055, 9050, 9150)          # Latens' own bundled Tor, system Tor, Tor Browser
 ACTIONS = {"balance", "send", "claim", "received", "receipt", "verify-receipt"}
 DEFAULT_LIMITS = {"max_amount": Decimal("1"), "daily_limit": Decimal("3000")}
@@ -73,6 +79,13 @@ class Result:
     online: Optional[bool] = None    # False = balance came from the cached chain (may be stale)
     left_outbox: Optional[bool] = None   # with --wait-mined: True once no send is pending (mined, or dropped as invalid)
     notes: List[str] = field(default_factory=list)
+    invoice: Optional[str] = None    # `invoice`: the payment request to give the payer (latens:ADDRESS?amount=..&id=..)
+    payments: Optional[list] = None  # `received`: payments this wallet received (optionally for one invoice id)
+    total: Optional[str] = None      # `received`: sum of those payments, LTNS
+    paid: Optional[bool] = None      # `received --invoice ID --amount X`: True once at least X arrived for that id
+    final: Optional[bool] = None     # `received --invoice`: same as paid_final when paid, else None
+    paid_final: Optional[bool] = None  # `received --invoice`: at least the invoiced amount is in FINAL payments
+    invoice_id: Optional[str] = None # `invoice`: the fresh random id of the new invoice
 
 
 @dataclass
@@ -339,6 +352,142 @@ def do_send(cfg: Cfg, to: str, amount: str, ref: str, timeout: int) -> Result:
     return Result("failed", " | ".join(clean_lines(cp.stderr or cp.stdout)) or f"CLI exit code {cp.returncode}")
 
 
+def parse_invoice(s: str) -> Optional[dict]:
+    """latens:ADDRESS[?amount=X][&id=REF] -> {"to", "amount" or None, "id" or None}. Strict: anything odd -> None."""
+    s = (s or "").strip()
+    if not s.startswith(REQUEST_PREFIX) or not s.isascii():
+        return None
+    addr, _, query = s[len(REQUEST_PREFIX):].partition("?")
+    if not ADDR_RE.match(addr):
+        return None
+    out = {"to": addr.lower(), "amount": None, "id": None}
+    for kv in filter(None, query.split("&")):
+        k, sep, v = kv.partition("=")
+        if not sep or k not in ("amount", "id") or out[k] is not None:
+            return None                               # unknown, empty or repeated field: refuse rather than guess
+        if k == "amount" and not (AMOUNT_RE.match(v) and Decimal(v) > 0):
+            return None
+        if k == "id" and not (REF_RE.match(v) and v not in ACTIONS):
+            return None
+        out[k] = v
+    return out
+
+
+def invoices_path(cfg: Cfg) -> Path:
+    return cfg.key.with_suffix(".invoices")
+
+
+def issued_invoices(cfg: Cfg) -> Dict[str, dict]:
+    """Invoices THIS wallet issued (payee side), by id. Only these can be checked with `received --invoice`."""
+    p = invoices_path(cfg)
+    out: Dict[str, dict] = {}
+    if p.exists():
+        for line in p.read_text().splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("id"):
+                out.setdefault(rec["id"], rec)
+    return out
+
+
+def own_address(cfg: Cfg) -> Optional[str]:
+    stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
+    try:
+        cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key)], input=stdin_data, capture_output=True,
+                            text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
+    except subprocess.TimeoutExpired:
+        return None
+    addr = cp.stdout.strip().lower()
+    return addr if cp.returncode == 0 and ADDR_RE.match(addr) else None
+
+
+def do_invoice(cfg: Cfg, amount: str, label: Optional[str]) -> Result:
+    """A payment request for THIS wallet (no network). The id is always fresh and random (never chosen by the payer),
+    and is recorded in <wallet>.invoices so a payment can only ever count for the invoice it was made for."""
+    issued = issued_invoices(cfg)
+    inv_id = "inv-" + os.urandom(6).hex()              # 48 random bits; 16 characters, the CLI's maximum
+    while inv_id in issued:
+        inv_id = "inv-" + os.urandom(6).hex()
+    stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
+    try:
+        cp = subprocess.run([str(cfg.bin), "invoice", "--key", str(cfg.key), "--amount", amount, "--id", inv_id],
+                            input=stdin_data, capture_output=True, text=True, timeout=30, env=child_env(cfg),
+                            cwd=str(cfg.bin.parent))
+    except subprocess.TimeoutExpired:
+        return Result("failed", "invoice timed out")
+    req = cp.stdout.strip().splitlines()[-1] if cp.stdout.strip() else ""
+    parsed = parse_invoice(req)
+    me = own_address(cfg)
+    if (cp.returncode != 0 or not parsed or parsed["id"] != inv_id or not me or parsed["to"] != me
+            or parsed["amount"] is None or Decimal(parsed["amount"]) != Decimal(amount)):
+        return Result("failed", " | ".join(clean_lines(cp.stderr or cp.stdout)) or "the CLI did not return a matching invoice")
+    p = invoices_path(cfg)
+    private_file(p)
+    with p.open("a") as f:
+        f.write(json.dumps({"id": inv_id, "amount": amount, "label": label, "ts": round(time.time(), 3),
+                            "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return Result("ok", f"give `invoice` to the payer; then check it with: received --invoice {inv_id}",
+                  invoice=req, invoice_id=inv_id)
+
+
+def do_received(cfg: Cfg, inv_id: Optional[str], expect: Optional[Decimal], timeout: int) -> Result:
+    """Payments received. With an invoice id (one this wallet issued): `paid` = at least the invoiced amount arrived,
+    `paid_final` = at least that much is in payments that are final (64+ blocks deep). Deliver on `paid_final`."""
+    inv = None
+    if inv_id is not None:
+        inv = issued_invoices(cfg).get(inv_id)
+        if not inv:
+            return Result("bad_input", f"{inv_id} is not an invoice this wallet issued (make one with `invoice`)")
+        if expect is not None and expect != Decimal(inv["amount"]):
+            return Result("bad_input", f"invoice {inv_id} is for {inv['amount']} LTNS, not {expect}")
+        expect = Decimal(inv["amount"])
+    args = ["received", "--json"] + (["--invoice", inv_id] if inv_id else [])
+    try:
+        cp = run_latens(cfg, args, timeout)
+    except CliTimeout:
+        return Result("timeout_unknown", f"no answer within {timeout}s; try again")
+    if cp.returncode != 0:
+        return Result("failed", " | ".join(clean_lines(cp.stderr or cp.stdout)))
+    rows = None
+    for line in reversed(cp.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("[") and not line.startswith("[wallet]"):
+            try:
+                rows = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if not isinstance(rows, list):
+        return Result("failed", "unrecognised CLI output for `received`")
+    payments, total, final_total = [], Decimal("0"), Decimal("0")
+    for r in rows:
+        if not isinstance(r, dict) or (inv_id and r.get("invoice") != inv_id):   # never trust the filter blindly
+            continue
+        amt = finite_decimal(r.get("amount", "0")) or Decimal("0")
+        fin = r.get("final") is True
+        total += amt
+        final_total += amt if fin else Decimal("0")
+        payments.append({"block": r.get("block"), "amount": str(amt), "invoice": r.get("invoice") or None,
+                         "tx_id": r.get("tx"), "final": fin})
+    st = parse_status(cp.stdout)
+    res = Result("ok", f"{len(payments)} payment(s) received" + (f" for invoice {inv_id}" if inv_id else ""),
+                 payments=payments, total=str(total), online=st.get("online"), invoice_id=inv_id)
+    if expect is not None:
+        res.paid = total >= expect
+        res.paid_final = final_total >= expect
+        res.final = res.paid_final if res.paid else None
+        if res.paid and not res.paid_final:
+            res.notes.append("paid, but not final yet (64 blocks, about 32 minutes). Deliver only when paid_final "
+                             "is true. Finality here means 64 blocks deep, not an absolute guarantee (beta).")
+    if res.online is False:
+        res.notes.append("offline: this is from the cached chain and may be out of date")
+    return res
+
+
 def wait_until_left_outbox(cfg: Cfg, wait: int) -> bool:
     deadline = time.time() + wait
     while time.time() < deadline:
@@ -371,7 +520,7 @@ def clear_ref(cfg: Cfg, ref: str) -> Result:
 # ----------------------------------------------------------------------------- main
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["address", "balance", "send", "clear-ref"])
+    ap.add_argument("command", choices=["address", "balance", "send", "invoice", "received", "clear-ref"])
     ap.add_argument("ref_to_clear", nargs="?", help=argparse.SUPPRESS)
     ap.add_argument("--bin", default=str(HERE / "latens"))
     ap.add_argument("--wallet", default=str(HERE / "agent-wallet.dat"), help="wallet key file (passed to the CLI as --key)")
@@ -387,6 +536,9 @@ def main() -> int:
     ap.add_argument("--max-amount", default=None, help="lower the per-payment limit for this run (cannot raise it)")
     ap.add_argument("--daily-limit", default=None, help="lower the 24-hour limit for this run (cannot raise it)")
     ap.add_argument("--wait-mined", type=int, default=0, metavar="SECS", help="after sending, poll until it leaves the outbox")
+    ap.add_argument("--pay", help="send: pay this invoice (latens:ADDRESS?amount=X&id=REF) instead of --to/--amount/--ref")
+    ap.add_argument("--label", help="invoice: your own note for this invoice (kept locally, never sent on-chain)")
+    ap.add_argument("--invoice", help="received: only payments for this invoice id")
     def arg_error(message: str) -> None:            # agents always get JSON, even for a bad command line
         print(json.dumps(asdict(Result("bad_input", f"bad arguments: {message}"))))
         sys.exit(4)
@@ -437,6 +589,15 @@ def main() -> int:
         print(addr)                      # the address is public; it is meant to be shared
         return 0
 
+    # ---- invoice (no network): a payment request for this wallet, with a fresh random id
+    if a.command == "invoice":
+        if not (a.amount and a.amount.isascii() and AMOUNT_RE.match(a.amount) and Decimal(a.amount) > 0):
+            return finish(Result("bad_input", "invoice needs --amount, a positive number like 0.5"), 4)
+        if a.label is not None and (len(a.label) > 64 or not a.label.isprintable()):
+            return finish(Result("bad_input", "--label: up to 64 printable characters"), 4)
+        res = do_invoice(cfg, a.amount, a.label)
+        return finish(res, 0 if res.status == "ok" else 1)
+
     lock_path = cfg.key.with_suffix(".lock")
     private_file(lock_path)
     lock = open(lock_path, "w")
@@ -462,6 +623,36 @@ def main() -> int:
         res = do_balance(cfg, a.timeout or 300)
         return finish(res, 0 if res.status == "ok" else (3 if res.status == "timeout_unknown" else 1))
 
+    if a.command == "received":
+        if a.invoice is not None and (not REF_RE.match(a.invoice) or a.invoice in ACTIONS):
+            return finish(Result("bad_input", "--invoice: an invoice id made by `invoice`"), 4)
+        expect = None
+        if a.amount is not None:
+            if not (a.amount.isascii() and AMOUNT_RE.match(a.amount) and Decimal(a.amount) > 0) or not a.invoice:
+                return finish(Result("bad_input", "--amount with received needs --invoice and a positive number"), 4)
+            expect = Decimal(a.amount)
+        res = do_received(cfg, a.invoice, expect, a.timeout or 300)
+        code = {"ok": 0, "timeout_unknown": 3, "bad_input": 4}.get(res.status, 1)
+        return finish(res, code)
+
+    # ---- send --pay INVOICE: take address, amount and ref from the invoice (they must agree with any flags given)
+    if a.pay is not None:
+        inv = parse_invoice(a.pay)
+        if not inv:
+            return finish(Result("bad_input", "--pay must be a Latens invoice: latens:ADDRESS?amount=X&id=REF"), 4)
+        clash = [n for n, mine, theirs in (("--to", a.to, inv["to"]), ("--amount", a.amount, inv["amount"]),
+                                            ("--ref", a.ref, inv["id"]))
+                 if mine is not None and theirs is not None and
+                 (mine.lower() != theirs if n == "--to" else
+                  (finite_decimal(mine) != finite_decimal(theirs) if n == "--amount" else mine != theirs))]
+        if clash:
+            return finish(Result("bad_input", f"{', '.join(clash)} disagree(s) with the invoice"), 4)
+        a.to = inv["to"]
+        a.amount = inv["amount"] or a.amount
+        a.ref = inv["id"] or a.ref
+        if not inv["amount"] and not a.amount:
+            return finish(Result("bad_input", "this invoice has no amount: add --amount"), 4)
+
     # ---- send: validate everything before touching the CLI
     try:
         limits = load_limits(Path(a.config).expanduser().resolve())
@@ -475,7 +666,7 @@ def main() -> int:
                 problems.append(f"--{name.replace('_', '-')} must be a plain number")
             else:
                 limits[name] = min(limits[name], v)          # can only lower the configured limit
-    amount = finite_decimal(a.amount) if a.amount and AMOUNT_RE.match(a.amount) else None
+    amount = finite_decimal(a.amount) if a.amount and a.amount.isascii() and AMOUNT_RE.match(a.amount) else None
     fee = finite_decimal(a.fee) if re.match(r"^\d{1,6}(\.\d{1,9})?$", a.fee or "") else None
     if not a.to or not ADDR_RE.match(a.to):
         problems.append("--to must be a 128-character hex address")
