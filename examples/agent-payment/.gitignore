@@ -7,6 +7,7 @@
 *.outbox
 *.chain
 *.lock
+*.invoices
 agent_payments.jsonl
 agent_payment.log
 *.log
