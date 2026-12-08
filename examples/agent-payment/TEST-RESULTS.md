@@ -16,6 +16,9 @@ Tested 2026-12-08 on Latens Mainnet Beta (unaudited), macOS, latens v0.9.6, over
 | HTTP API `POST /send` 0.05 LTNS, ref `api-test-1` | Submitted and mined. Tx `f6b9d439ee66395232d777759a6914d268b9ae9a453b297c72fe8814c8a97549`. Balance 1.83 → 1.77 |
 | Same API request again | `already_sent` with the same tx hash; nothing sent |
 | API running in the background (macOS login item) | `GET /balance` answered with no Terminal window open |
+| **Agent to agent, round 1:** agent B invoices agent A 0.3 LTNS; A pays the invoice through its API; B checks `received` | `paid: true`. Tx `cedb28dce4092d848101d6c55b3cc959a20bf4fd9cae454070ea9892311f375a` |
+| **Agent to agent, round 2:** A invoices B 0.1 LTNS through its API; B pays with `send --pay`; A checks `/received` | `paid: true`. Tx `a0639ac77eca88bac32e936424e843e761b5e8be8487e33dce099dde905422f8` |
+| Balances after both rounds | A 1.56 → 1.35, B 0.19 → 0.38: exact (an earlier run of the same test before the review fixes also matched: txs `90a2c02d29436fb818a066d586cb41f8f199c015f74dc6c5b4038480de1d437a`, `fef96ace40c8c286fcb420357e23cd380778fe61773100e361b8d044a42ab468`) |
 
 ## Independent security review
 
@@ -50,6 +53,20 @@ A second review, by a reviewer who had not written `latens_api.py`, found nothin
 
 Every attack from the review was re-run against the fixed API with a test double of the CLI; each is now refused or handled.
 
+## Independent security review of the agent-to-agent code
+
+A third review looked at invoices from the point of view of a dishonest other agent. It found **no way to make a payer overpay or pay twice** (limits, ref checks and the started-record-first rule all apply to invoices). Findings and fixes:
+
+| Severity | Finding | Fixed |
+|---|---|---|
+| High | Invoice ids could be reused or chosen by the payer, so one earlier payment could count as paying a new invoice ("pay once, get two deliveries") | Ids are always fresh and random (`inv-` + 48 random bits) and recorded in `<wallet>.invoices`; `received` only accepts ids that wallet issued and checks each payment's id itself |
+| Medium | `received --amount 0` answered `paid: true` with nothing received | Amount must be above 0 and match the recorded invoice |
+| Medium | `paid` and `final` were separate; a payer could keep `final` false by sending dust after paying | New `paid_final` (final payments cover the invoiced amount); dust after full payment no longer matters |
+| Low | Payer refs and payee invoice ids share the payer's ledger namespace | Documented. A payee that picks colliding ids can only make a payment be refused, never paid twice; random ids make this irrelevant between honest agents |
+| Low | `GET /received` without an invoice listed every payment; failures used 502/503 for bad input; a slow `/received` paused sends | `/received` needs one invoice id and shortens tx ids; 400 for bad input; only a stuck send pauses sends |
+
+Every earlier API attack was re-run against this version and still fails.
+
 ## Known limits (not fixed, by design or not fixable here)
 
 - Not a sandbox: an agent with general shell or file access can read the wallet key and spend without this script.
@@ -57,4 +74,5 @@ Every attack from the review was re-run against the fixed API with a test double
 - If the wallet app and the script use the same wallet file at the same time, the reported tx ID can belong to the other program's payment.
 - `left_outbox: true` means the payment is no longer pending (normally mined; the CLI also drops payments that became invalid).
 - The API trusts any program that has the token; it cannot tell which local agent is calling.
+- `paid_final` means 64 blocks deep. The beta has no finality gadget, so it is very unlikely, not impossible, to be undone.
 - The script, the API and Latens itself have had no outside audit.
