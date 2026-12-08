@@ -9,8 +9,17 @@ global daily limit.
 
 Endpoints (all need the header  Authorization: Bearer <token>):
     GET  /balance                 -> {"ok": true, "balance": "1.77", "pending_sends": 0, "online": true, ...}
-    POST /send   {"to_address": "<128 hex>", "amount": 0.1, "ref": "order-17"}
+    POST /send   {"to_address": "<128 hex>", "amount": 0.1, "ref": "order-17"}   or   {"invoice": "latens:..."}
                                   -> {"ok": true, "status": "submitted", "tx_hash": "6c2b...", ...}
+    POST /invoice {"amount": 0.5, "label": "job 42"}   (label optional, kept locally)
+                                  -> {"ok": true, "invoice": "latens:<this wallet>?amount=0.5&id=inv-3f9a...",
+                                      "invoice_id": "inv-3f9a...", ...}
+    GET  /received?invoice=inv-3f9a...
+                                  -> {"ok": true, "paid": true, "paid_final": false, "total": "0.5", ...}
+
+Agent-to-agent: the payee agent makes an invoice (always a fresh random id; never let the payer choose it) and hands
+it over; the payer agent POSTs it to its own /send; the payee polls /received and delivers only when paid_final is
+true. No server holds anyone's coins.
 
 `ref` is required: it is the idempotency key. If the agent's HTTP call times out, it retries with the SAME ref,
 address and amount and can never pay twice. A new ref means a new payment. Reusing a ref for a different address
@@ -73,9 +82,26 @@ hang_until = 0.0
 
 
 class SendRequest(BaseModel):
-    to_address: StrictStr
-    amount: Union[StrictStr, StrictInt, StrictFloat]    # true/false are refused; text must be plain ASCII digits
-    ref: StrictStr
+    # Either an invoice from the payee agent, or to_address + amount + ref.
+    invoice: Optional[StrictStr] = None
+    to_address: Optional[StrictStr] = None
+    amount: Optional[Union[StrictStr, StrictInt, StrictFloat]] = None   # true/false refused; plain ASCII digits only
+    ref: Optional[StrictStr] = None
+
+
+class InvoiceRequest(BaseModel):
+    amount: Union[StrictStr, StrictInt, StrictFloat]
+    label: Optional[StrictStr] = None    # your own note, kept locally; the invoice id itself is always fresh and random
+
+
+def amount_text(v) -> Optional[str]:
+    """Exact text of an amount, or None if it is not a plain positive ASCII decimal."""
+    if v is None or isinstance(v, bool):
+        return None
+    txt = repr(v) if isinstance(v, float) else str(v).strip()   # repr keeps 0.1 as "0.1"
+    if not txt.isascii() or not ap.AMOUNT_RE.match(txt) or Decimal(txt) <= 0:
+        return None
+    return txt
 
 
 @app.middleware("http")
@@ -93,7 +119,7 @@ def bad(msg: str, code: int = 400) -> JSONResponse:
     return JSONResponse({"ok": False, "status": "bad_input", "error": msg}, status_code=code)
 
 
-async def run_script(args, timeout: int) -> tuple:
+async def run_script(args, timeout: int, is_send: bool = False) -> tuple:
     """Runs agent_payment.py and returns (exit_code or None, parsed JSON or None). Never raises for a timeout."""
     global hang_until
     proc = await asyncio.create_subprocess_exec(
@@ -103,7 +129,8 @@ async def run_script(args, timeout: int) -> tuple:
     try:
         out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        hang_until = time.time() + HANG_PAUSE
+        if is_send:
+            hang_until = time.time() + HANG_PAUSE
         for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
             try:
                 os.killpg(proc.pid, sig)
@@ -116,7 +143,7 @@ async def run_script(args, timeout: int) -> tuple:
                 continue
         return None, {"status": "timeout_unknown",
                       "detail": f"no answer within {timeout}s. Do NOT pay again: check /balance later. Retrying the "
-                                "same ref is always safe; new sends are paused for 10 minutes."}
+                                "same ref is always safe" + ("; new sends are paused for 10 minutes." if is_send else ".")}
     lines = [l for l in out.decode(errors="replace").splitlines() if l.strip().startswith("{")]
     try:
         return proc.returncode, json.loads(lines[-1])
@@ -138,30 +165,77 @@ async def balance():
     return JSONResponse({"ok": False, **res}, status_code=503, headers={"Retry-After": "60"})
 
 
+@app.post("/invoice")
+async def invoice(req: InvoiceRequest):
+    """A payment request for THIS agent's wallet, with a fresh random id. No network needed."""
+    amount_txt = amount_text(req.amount)
+    if amount_txt is None:
+        return bad("amount must be a plain positive number like 0.5")
+    args = ["invoice", "--amount", amount_txt]
+    if req.label is not None:
+        if len(req.label) > 64 or not req.label.isprintable():
+            return bad("label: up to 64 printable characters")
+        args += ["--label", req.label]
+    code, res = await run_script(args, 60)               # no wallet lock: invoices do not touch the chain or ledger
+    if code == 0 and res and res.get("invoice"):
+        return JSONResponse({"ok": True, "invoice": res["invoice"], "invoice_id": res.get("invoice_id"),
+                             "amount": amount_txt, "label": req.label,
+                             "detail": "give `invoice` to the payer; then GET /received?invoice=<invoice_id> and "
+                                       "deliver only when paid_final is true"})
+    res = res or {"status": "failed", "detail": "no answer"}
+    return JSONResponse({"ok": False, **res}, status_code=400 if code == 4 else 502)
+
+
+@app.get("/received")
+async def received(invoice: Optional[str] = None):
+    """Was this invoice (one this wallet issued) paid? `paid_final` true = deliver. Only one invoice per call."""
+    if invoice is None or not ap.REF_RE.match(invoice) or invoice in ap.ACTIONS:
+        return bad("invoice: the invoice_id returned by POST /invoice")
+    async with wallet_lock:
+        code, res = await run_script(["received", "--invoice", invoice], BALANCE_TIMEOUT)
+    if code == 0 and res:
+        for p in res.get("payments") or []:
+            if p.get("tx_id"):
+                p["tx_id"] = p["tx_id"][:16]            # enough to recognise it; full ids stay in the wallet
+        return JSONResponse({"ok": True, **res})
+    res = res or {"status": "failed", "detail": "no answer"}
+    return JSONResponse({"ok": False, **res}, status_code=400 if code == 4 else 503, headers={"Retry-After": "60"})
+
+
 @app.post("/send")
 async def send(req: SendRequest):
-    # ---- amount: exact, plain ASCII decimal text only
-    if isinstance(req.amount, float):
-        amount_txt = repr(req.amount)          # shortest text of the JSON number: 0.1 stays "0.1"
+    # ---- either an invoice from the payee, or to_address + amount + ref (they must agree if both are given)
+    if req.invoice is not None:
+        inv = ap.parse_invoice(req.invoice)
+        if not inv:
+            return bad("invoice must be a Latens invoice: latens:ADDRESS?amount=X&id=REF")
+        given_amt = amount_text(req.amount) if req.amount is not None else None
+        if ((req.to_address and req.to_address.lower() != inv["to"]) or
+                (req.amount is not None and (given_amt is None or (inv["amount"] and Decimal(given_amt) != Decimal(inv["amount"])))) or
+                (req.ref and inv["id"] and req.ref != inv["id"])):
+            return bad("to_address / amount / ref disagree with the invoice")
+        to_address, amount_txt, ref = inv["to"], inv["amount"] or given_amt, inv["id"] or req.ref
+        if amount_txt is None:
+            return bad("this invoice has no amount: add amount")
+        if ref is None:
+            return bad("this invoice has no id: add ref")
     else:
-        amount_txt = str(req.amount).strip()
-    if not amount_txt.isascii() or not ap.AMOUNT_RE.match(amount_txt):     # \d alone would accept non-ASCII digits
-        return bad("amount must be a plain positive number like 0.25 (digits and one dot, no exponent)")
-    try:
-        amount = Decimal(amount_txt)
-    except InvalidOperation:
-        return bad("amount must be a number")
-    if amount <= 0:
-        return bad("amount must be more than 0")
-    if not ap.ADDR_RE.match(req.to_address):
+        to_address, amount_txt, ref = req.to_address, amount_text(req.amount), req.ref
+        if to_address is None or ref is None or req.amount is None:
+            return bad("give either invoice, or to_address + amount + ref")
+        if amount_txt is None:
+            return bad("amount must be a plain positive number like 0.25 (digits and one dot, no exponent)")
+    amount = Decimal(amount_txt)
+    if not ap.ADDR_RE.match(to_address):
         return bad("to_address must be a 128-character hex Latens address")
-    if not ap.REF_RE.match(req.ref) or req.ref in ap.ACTIONS:
+    if not ap.REF_RE.match(ref) or ref in ap.ACTIONS:
         return bad("ref: 1-16 letters, digits, . _ - (starting with a letter or digit)")
-    to = req.to_address.lower()
+    to = to_address.lower()
+    req_ref = ref
 
     async with wallet_lock:
         cfg = ledger_cfg()
-        prev = ap.latest_by_ref(cfg).get(req.ref)
+        prev = ap.latest_by_ref(cfg).get(req_ref)
         if prev and prev.get("status") in ap.SPENDING_STATUSES:
             same_to = prev.get("to", "") == to[:8] + "..." + to[-6:]
             try:
@@ -170,14 +244,14 @@ async def send(req: SendRequest):
                 same_amount = False
             if not (same_to and same_amount):
                 return JSONResponse({"ok": False, "status": "ref_conflict",
-                                     "error": f"ref {req.ref} was already used for a different payment "
+                                     "error": f"ref {req_ref} was already used for a different payment "
                                               f"({prev.get('amount')} to {prev.get('to')}); use a new ref"},
                                     status_code=409)
             if prev.get("status") == "submitted" and prev.get("tx_id"):
                 return JSONResponse({"ok": True, "status": "already_sent", "tx_hash": prev["tx_id"],
-                                     "detail": f"ref {req.ref} was already paid; nothing new was sent"})
+                                     "detail": f"ref {req_ref} was already paid; nothing new was sent"})
             return JSONResponse({"ok": False, "status": prev.get("status"), "tx_hash": prev.get("tx_id"),
-                                 "detail": f"ref {req.ref} was already started and its outcome is not confirmed "
+                                 "detail": f"ref {req_ref} was already started and its outcome is not confirmed "
                                            f"({prev.get('status')}). Do NOT pay again; check /balance later."},
                                 status_code=202)
 
@@ -194,8 +268,8 @@ async def send(req: SendRequest):
                                           f"this payment ({amount} + fee {FEE}) would go over"},
                                 status_code=429)
 
-        code, res = await run_script(["send", "--to", to, "--amount", amount_txt, "--ref", req.ref], SEND_TIMEOUT)
-        after = ap.latest_by_ref(ledger_cfg()).get(req.ref)
+        code, res = await run_script(["send", "--to", to, "--amount", amount_txt, "--ref", req_ref], SEND_TIMEOUT, is_send=True)
+        after = ap.latest_by_ref(ledger_cfg()).get(req_ref)
 
     if res is not None and code in (0, 2, 3, 4):
         status_code = {0: 200, 2: 202, 3: 202, 4: 400}[code]
