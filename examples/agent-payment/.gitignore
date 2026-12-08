@@ -1,0 +1,18 @@
+# Never commit wallet keys or anything derived from them
+*.dat
+*.wallet
+*.key
+*.plain-backup
+*.sent
+*.outbox
+*.chain
+*.lock
+agent_payments.jsonl
+agent_payment.log
+*.log
+.env
+*.enc-tmp
+latens
+watch.chain
+*view-key*
+agent_payment.conf
