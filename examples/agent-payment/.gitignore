@@ -16,3 +16,5 @@ latens
 watch.chain
 *view-key*
 agent_payment.conf
+api_token.txt
+api-server.log
