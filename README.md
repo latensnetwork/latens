@@ -1,4 +1,4 @@
-# Latens v0.9.6 (experimental, Mainnet Beta, unaudited)
+# Latens v0.9.6 (Mainnet Beta, unaudited)
 
 A shielded-payment blockchain node: Zcash-style 2-in/2-out private transactions,
 a 4-tier network transport stack (I2P -> Yggdrasil -> Tor -> Bluetooth, plus an optional
