@@ -1,10 +1,10 @@
 [package]
 name = "latens"
-version = "0.9.6"
+version = "0.9.7"
 edition = "2021"
 authors = ["Latens Network LLC"]
 license = "MIT OR Apache-2.0"
-description = "Experimental shielded blockchain node (transparent Halo2 proofs, no trusted setup). NOT audited, NOT production-ready."
+description = "Shielded blockchain node (transparent Halo2 proofs, no trusted setup). Mainnet Beta: NOT audited yet."
 
 [features]
 default = []

@@ -8,6 +8,7 @@
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 
 pub mod ai;
+pub mod blocklog;
 pub mod chain;
 pub mod clearnet;
 pub mod genesis;
@@ -28,7 +29,13 @@ pub mod ble;
 
 pub mod fuzz_support;
 
-/// Same as the helper in main.rs (net.rs saves the chain with it). Keep the two in step.
+/// Same as the helpers in main.rs (net.rs uses them). Keep them in step.
+pub(crate) fn encode_block(b: &chain::Block) -> Vec<u8> {
+    use bincode::Options;
+    bincode::DefaultOptions::new().serialize(b).expect("a block always encodes")
+}
+
+/// Same as the helper in main.rs. Keep the two in step.
 fn write_bincode<T: serde::Serialize>(path: &std::path::Path, v: &T) {
     use bincode::Options;
     if let Ok(b) = bincode::DefaultOptions::new().serialize(v) {
