@@ -1,8 +1,9 @@
 # Multi-machine testnet + persistence (v0.9.1)
 
 ## Persistence
-`latens node ... --data-dir DIR` keeps the chain in `DIR/chain.bin` (saved every 5 s while it
-grows). On restart every saved block is fully re-validated before it is trusted, then the node
+`latens node ... --data-dir DIR` keeps the chain in `DIR/blocks.log` (v0.9.7+: each new block is
+appended and fsynced; v0.9.6 and older used `DIR/chain.bin`, which is migrated automatically).
+On restart every saved block is fully re-validated before it is trusted, then the node
 syncs the rest from peers. Delete `DIR` to start fresh. Wallets already had `<key>.chain`.
 Without `--data-dir` nothing is saved (old behaviour).
 

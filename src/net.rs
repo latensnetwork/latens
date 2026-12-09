@@ -1069,21 +1069,37 @@ impl Node {
         self.lock_state().chain.tip().header.block_number
     }
 
-    /// Saves the chain (without genesis) to `path` whenever it has grown. Atomic (tmp + rename).
-    /// The file is re-validated block by block on load, so it is never trusted.
-    pub async fn persist_loop(self: Arc<Self>, path: std::path::PathBuf) {
-        // Track the tip HASH, not the length: after a reorg the length can stay the same.
-        let mut saved: Option<Hash> = None;
+    /// Keeps `log` (DIR/blocks.log) equal to our chain, without genesis. `saved[i]` is the hash
+    /// of the block stored as record i (height i + 1). Each round only the new blocks are
+    /// appended; after a reorg the replaced blocks are cut from the end first. Every write is
+    /// fsynced. The log is re-validated block by block on load, so it is never trusted.
+    pub async fn persist_loop(self: Arc<Self>, mut log: crate::blocklog::BlockLog, mut saved: Vec<Hash>) {
         loop {
-            sleep(Duration::from_secs(5)).await;
-            let blocks: Option<(Hash, Vec<Block>)> = {
+            sleep(Duration::from_secs(2)).await;
+            let (keep, new_blocks): (usize, Vec<Block>) = {
                 let st = self.lock_state();
-                let tip = st.chain.tip_hash();
-                (saved != Some(tip)).then(|| (tip, st.chain.blocks[1..].to_vec()))
+                let c = &st.chain;
+                let tip = c.tip_height() as usize;
+                // Highest stored height that still matches the chain. Blocks link by parent
+                // hash, so everything below a matching block matches too.
+                let mut keep = saved.len().min(tip);
+                while keep > 0 && c.hash_at(keep as u64) != Some(saved[keep - 1]) {
+                    keep -= 1;
+                }
+                if keep == saved.len() && keep == tip {
+                    continue;
+                }
+                (keep, c.blocks[keep + 1..].to_vec())
             };
-            if let Some((tip, b)) = blocks {
-                crate::write_bincode(&path, &b);
-                saved = Some(tip);
+            if let Err(e) = log.truncate(keep) {
+                eprintln!("[node] can't save the chain (truncate): {e}");
+                continue;
+            }
+            saved.truncate(keep);
+            let enc: Vec<Vec<u8>> = new_blocks.iter().map(crate::encode_block).collect();
+            match log.append_batch(&enc) {
+                Ok(()) => saved.extend(new_blocks.iter().map(|b| b.header.block_hash())),
+                Err(e) => eprintln!("[node] can't save the chain (append): {e}"),
             }
         }
     }
@@ -1624,7 +1640,9 @@ impl Node {
         let mut reached = false;
         loop {
             let (h, tip_hash) = self.tip();
-            let bs = match s.get_blocks(h + 1).await {
+            // v0.9.6 batch request (up to MAX_BLOCKS_PER_BATCH blocks per round trip); an older peer
+            // makes the session fall back to the 2-block request by itself.
+            let bs = match s.get_blocks_batch(h + 1).await {
                 Ok(bs) => bs,
                 Err(_) => return reached,
             };

@@ -2,6 +2,7 @@
 //! See README.md for what still blocks a real launch.
 
 mod ai;
+mod blocklog;
 mod chain;
 mod clearnet;
 mod genesis;
@@ -491,24 +492,48 @@ fn run_node(args: &[String]) {
     let ps = proof_system();
     let mut chain = load_chain(Path::new(&need(args, "--genesis")), &ps);
     apply_checkpoints(args, &mut chain);
-    // Persistence: --data-dir DIR keeps the chain in DIR/chain.bin. The file is never trusted:
-    // every block is fully re-validated on load, like the wallet cache.
-    let persist: Option<PathBuf> = flag(args, "--data-dir").map(|d| {
+    // Persistence (v0.9.7): --data-dir DIR keeps the chain in DIR/blocks.log, an append-only
+    // log (see blocklog.rs). It is never trusted: every block is fully re-validated on load.
+    // A v0.9.6 DIR/chain.bin is migrated on first start and then left alone (rollback copy).
+    let persist: Option<(blocklog::BlockLog, Vec<Hash>)> = flag(args, "--data-dir").map(|d| {
         std::fs::create_dir_all(&d).unwrap_or_else(|e| die(e));
-        PathBuf::from(d).join("chain.bin")
-    });
-    if let Some(p) = &persist {
-        let saved: Vec<Block> = read_bincode(p).unwrap_or_default();
-        let mut ok = 0usize;
+        let dir = PathBuf::from(d);
+        let log_path = dir.join("blocks.log");
+        let (mut log, records) = blocklog::BlockLog::open(&log_path)
+            .unwrap_or_else(|e| die(format!("can't open {}: {e}", log_path.display())));
+        let (saved, from): (Vec<Block>, String) = if records.is_empty() {
+            let old = dir.join("chain.bin");
+            (read_bincode(&old).unwrap_or_default(), old.display().to_string())
+        } else {
+            let mut v = Vec::with_capacity(records.len());
+            for r in &records {
+                match decode_block(r) {
+                    Some(b) => v.push(b),
+                    None => break,
+                }
+            }
+            (v, log_path.display().to_string())
+        };
+        let migrating = records.is_empty() && !saved.is_empty();
+        let mut hashes: Vec<Hash> = Vec::with_capacity(saved.len());
         for b in &saved {
             if chain.apply_block(b, net::now_secs()).is_err() {
                 eprintln!("[node] saved chain diverged at height {}; ignoring the rest", b.header.block_number);
                 break;
             }
-            ok += 1;
+            hashes.push(b.header.block_hash());
         }
-        println!("[node] restored {ok} block(s) from {}", p.display());
-    }
+        println!("[node] restored {} block(s) from {from}", hashes.len());
+        if migrating {
+            let enc: Vec<Vec<u8>> = saved[..hashes.len()].iter().map(encode_block).collect();
+            log.append_batch(&enc).unwrap_or_else(|e| die(format!("can't write {}: {e}", log_path.display())));
+            println!("[node] moved {} block(s) into {} (chain.bin kept as a v0.9.6 rollback copy)", hashes.len(), log_path.display());
+        } else if log.len() > hashes.len() {
+            // drop records that no longer validate, so the log matches the chain we hold
+            log.truncate(hashes.len()).unwrap_or_else(|e| die(format!("can't write {}: {e}", log_path.display())));
+        }
+        (log, hashes)
+    });
     let signer = flag(args, "--validator-key").map(|p| genesis::load_validator_key(Path::new(&p)).unwrap_or_else(|e| die(e)));
     if let Some(s) = &signer {
         if !chain.spec().validators.iter().any(|v| v.key == s.verifying_key()) {
@@ -566,8 +591,8 @@ fn run_node(args: &[String]) {
     }
     let node = net::Node::new(cfg, chain, signer);
     let rt = runtime();
-    if let Some(p) = persist {
-        rt.spawn(node.clone().persist_loop(p));
+    if let Some((log, hashes)) = persist {
+        rt.spawn(node.clone().persist_loop(log, hashes));
     }
     if let Err(e) = rt.block_on(node.run()) {
         die(format!("node stopped: {e}"));
@@ -577,6 +602,17 @@ fn run_node(args: &[String]) {
 // ------------------------------------------------------------
 // Light wallet over the multi-transport, with a verified local chain cache and an outbox
 // ------------------------------------------------------------
+/// One block as stored in blocks.log (same bincode options as chain.bin).
+pub(crate) fn encode_block(b: &Block) -> Vec<u8> {
+    use bincode::Options;
+    bincode::DefaultOptions::new().serialize(b).expect("a block always encodes")
+}
+
+fn decode_block(bytes: &[u8]) -> Option<Block> {
+    use bincode::Options;
+    bincode::DefaultOptions::new().with_limit(blocklog::MAX_RECORD as u64).deserialize(bytes).ok()
+}
+
 fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     use bincode::Options;
     let bytes = std::fs::read(path).ok()?;
@@ -1087,7 +1123,7 @@ fn print_supply(chain: &Blockchain) {
 // ------------------------------------------------------------
 fn demo() {
     let ltns = |n: u64| n * GRAINS_PER_LTNS;
-    println!("=== LATENS CORE ENGINE v{} (experimental) ===", env!("CARGO_PKG_VERSION"));
+    println!("=== LATENS CORE ENGINE v{} (Mainnet Beta, unaudited) ===", env!("CARGO_PKG_VERSION"));
     println!(
         "max supply {} LTNS | genesis {} | vault {} | release {} per quarter ({} days) | burn {}% of fees",
         fmt_ltns(MAX_SUPPLY_GRAINS),
