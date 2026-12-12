@@ -38,8 +38,15 @@ with SOL) or on its P2P offer board, then come back here to receive it.
    New here? The "Get coins" tab has a free claim for the first 10,000
    wallets (5 LTNS, unlocked weekly over 28 days).
 
-Your wallet key is  latens-data/my.wallet . Back it up; whoever has that
-file has your coins. Deleting the folder deletes your wallet.
+On the first start you choose: create a new wallet, or restore one.
+A new wallet shows a 24-WORD RECOVERY PHRASE once. Write it on paper, in
+order, and keep it offline. Those words can rebuild your wallet on any
+computer (Start Latens again in an empty folder and choose "restore").
+Whoever has the words has your coins; nobody can recover them for you.
+
+Your wallet key file is  latens-data/my.wallet . Wallets made before
+v0.9.8 have no recovery phrase: back that file up; whoever has it has
+your coins. Deleting the folder deletes the wallet file.
 
 If Tor is blocked where you are, it switches to Snowflake bridges
 automatically. You can also put bridge lines from

@@ -528,11 +528,20 @@ fn join(args: &[String]) {
     } else {
         let k = data.join("my.wallet");
         if !k.exists() {
-            let ok = Command::new(me()).args(["keygen", "wallet", "--out"]).arg(&k).stdout(std::process::Stdio::null()).status();
-            if !matches!(ok, Ok(s) if s.success()) {
-                fail("Could not create a wallet.");
+            println!(
+                "\nNo wallet on this computer yet.\n  1) Create a new wallet (you get a 24-word recovery phrase to write down)\n  2) Restore a wallet from its 24-word recovery phrase"
+            );
+            let sub = loop {
+                match prompt("Type 1 or 2, then press Enter: ").trim() {
+                    "1" => break "wallet-new",
+                    "2" => break "wallet-restore",
+                    _ => {}
+                }
+            };
+            let ok = Command::new(me()).args([sub, "--out"]).arg(&k).status();
+            if !matches!(ok, Ok(s) if s.success()) || !k.exists() {
+                fail("No wallet was created. Start Latens again to try once more.");
             }
-            println!("Created your wallet: latens-data/my.wallet (back it up; it holds your coins).");
         }
         k
     };

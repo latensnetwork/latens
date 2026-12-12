@@ -18,7 +18,7 @@
 //! that would tell the node which notes are yours.
 
 use crate::chain::{build_transfer, Block, Blockchain, Hash, MerkleTree, SpendError, ZKTransaction};
-use crate::zk::{fr_from_bytes, fr_to_bytes, owner_of, random_fr, Fr, Note, ProofSystem, N_OUT};
+use crate::zk::{fr_from_bytes, fr_from_uniform, fr_to_bytes, owner_of, random_fr, Fr, Note, ProofSystem, N_IN, N_OUT};
 use rand::{CryptoRng, RngCore};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -39,7 +39,7 @@ pub const MEMO_LEN: usize = 32 + MEMO_PLAINTEXT_LEN + 16; // ephemeral pk + ciph
 
 /// Words the wallet command line uses as actions: refused as payment IDs so a flag value can
 /// never be mistaken for an action.
-const RESERVED_IDS: [&str; 6] = ["balance", "send", "claim", "received", "receipt", "verify-receipt"];
+const RESERVED_IDS: [&str; 7] = ["balance", "send", "claim", "received", "receipt", "verify-receipt", "move-all"];
 
 fn is_id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'
@@ -185,6 +185,22 @@ impl Keys {
         let seed = blake3::derive_key("latens test keys", label.as_bytes());
         use rand::{rngs::StdRng, SeedableRng};
         Self::generate(&mut StdRng::from_seed(seed))
+    }
+
+    /// Keys of address number `index` of a recovery-phrase wallet (v0.9.8), from the phrase's 32 bytes.
+    /// NEVER change this: every phrase wallet would restore to a different address (see phrase.rs tests).
+    pub fn from_phrase_entropy(entropy: &[u8; 32], index: u32) -> Self {
+        use zeroize::Zeroize;
+        let mut input = [0u8; 36];
+        input[..32].copy_from_slice(entropy);
+        input[32..].copy_from_slice(&index.to_le_bytes());
+        let mut wide = [0u8; 64];
+        blake3::Hasher::new_derive_key("latens wallet-phrase v1 nk").update(&input).finalize_xof().fill(&mut wide);
+        let nk = fr_from_uniform(&wide);
+        let vb = blake3::derive_key("latens wallet-phrase v1 view", &input);
+        input.zeroize();
+        wide.zeroize();
+        Self { nk, view: StaticSecret::from(vb) }
     }
 
     /// Secret key file contents: nk (32 bytes) || X25519 view secret (32 bytes).
@@ -464,5 +480,39 @@ impl Wallet {
         let me = self.keys.address();
         build_transfer(ps, tree, &spends, [(amount, to), (change, &me)], fee, payment_id, rng)
             .map_err(WalletError::Spend)
+    }
+
+    /// Moves EVERYTHING to `to` (v0.9.8: e.g. from an old wallet to a new recovery-phrase wallet).
+    /// A transaction spends at most N_IN notes, so this makes one transaction per pair of notes
+    /// (biggest first). Each pays (its notes - fee) to `to`; the change output is zero. Notes whose
+    /// value can't cover the fee are left behind (dust). Returns each tx with the amount it moves
+    /// and its payment note (for the sent record).
+    pub fn move_all<R: RngCore + CryptoRng>(
+        &self,
+        ps: &ProofSystem,
+        tree: &MerkleTree,
+        to: &Address,
+        fee: u64,
+        rng: &mut R,
+    ) -> Result<Vec<(ZKTransaction, u64, Note)>, WalletError> {
+        let mut notes = self.unspent();
+        notes.sort_by(|a, b| b.note.value.cmp(&a.note.value));
+        let me = self.keys.address();
+        let mut out = Vec::new();
+        for group in notes.chunks(N_IN) {
+            let total: u128 = group.iter().map(|n| n.note.value as u128).sum();
+            if total <= fee as u128 {
+                continue; // dust: moving it would cost more than it is worth
+            }
+            let amount = u64::try_from(total - fee as u128).map_err(|_| WalletError::AmountTooLarge)?;
+            let spends: Vec<(Note, Fr, usize)> = group.iter().map(|n| (n.note, self.keys.nk, n.leaf_index)).collect();
+            let (tx, notes_out) = build_transfer(ps, tree, &spends, [(amount, to), (0, &me)], fee, &NO_PAYMENT_ID, rng)
+                .map_err(WalletError::Spend)?;
+            out.push((tx, amount, notes_out[0]));
+        }
+        if out.is_empty() {
+            return Err(WalletError::InsufficientFunds);
+        }
+        Ok(out)
     }
 }

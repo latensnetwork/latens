@@ -17,6 +17,7 @@ pub mod lan;
 pub mod managed_net;
 pub mod managed_tor;
 pub mod net;
+pub mod phrase;
 pub mod quickstart;
 pub mod receipt;
 pub mod relay;
