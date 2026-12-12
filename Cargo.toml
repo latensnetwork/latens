@@ -1,6 +1,6 @@
 [package]
 name = "latens"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2021"
 authors = ["Latens Network LLC"]
 license = "MIT OR Apache-2.0"
@@ -30,6 +30,8 @@ rand_chacha = "0.3"
 argon2 = "0.5"
 zeroize = "1"
 rpassword = "7"
+# recovery phrase (v0.9.8): standard BIP-39 English word list and checksum (rust-bitcoin's crate)
+bip39 = "2"
 
 # networking: 4-tier stack. I2P (SOCKS5) -> Yggdrasil (direct TCP over 200::/7) -> Tor (SOCKS5)
 # -> Bluetooth/LAN store-and-forward when offline. Optional clearnet lane (hybrid mode) for block sync only.

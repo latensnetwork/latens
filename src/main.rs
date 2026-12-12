@@ -11,6 +11,7 @@ mod lan;
 mod managed_net;
 mod managed_tor;
 mod net;
+mod phrase;
 mod quickstart;
 mod receipt;
 mod relay;
@@ -63,7 +64,7 @@ fn need(args: &[String], name: &str) -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "latens {ver}  (EXPERIMENTAL, unaudited; see README.md)
+        "latens {ver}  (Mainnet Beta, unaudited; see README.md)
 
   latens [demo]                       in-process demo, no network
   latens quickstart [host|new-network] [--tor-bridges snowflake] [--text] [--no-browser]
@@ -75,6 +76,10 @@ fn usage() -> ! {
                                        key files. No proving keys: Halo2 is transparent.
   latens keygen wallet|validator --out FILE
   latens keygen voucher --out FILE    (the issuer key for early free claims; keep it OFF the validators)
+  latens wallet-new --out FILE        new wallet with a 24-word recovery phrase (shown once; you type 3 words back
+                                       before the file is written)
+  latens wallet-restore --out FILE [--phrase-stdin]
+                                       rebuild a wallet file from its 24 words (hidden typing)
   latens wallet-encrypt --key FILE    protect a wallet key file with a passphrase (asks twice; keeps a plain backup
                                        until you delete it; commands then ask for the passphrase, or read one line
                                        from standard input with --passphrase-stdin)
@@ -104,6 +109,8 @@ fn usage() -> ! {
                [--ble-fallback on|off] [--lan-relay on|off]
                balance | send --to <address hex> --amount LTNS --fee LTNS
                claim --voucher ID:SIGNATURE      redeem an early-claim voucher (5 LTNS, 28-day unlock)
+               move-all --to <address hex> [--fee LTNS]   send EVERY coin to another wallet (e.g. your new
+                                       recovery-phrase wallet); one tx per 2 notes, a fee each
   latens supply --genesis genesis.json --peer <peer>... [TRANSPORT FLAGS] [HYBRID FLAGS]
                                        (also prints the tip hash, for --checkpoint)
   latens genesis-check --genesis genesis.json
@@ -317,6 +324,8 @@ fn main() {
         Some("dev-init") => dev_init(&args[1..]),
         Some("keygen") => keygen(&args[1..]),
         Some("wallet-encrypt") => wallet_encrypt(&args[1..]),
+        Some("wallet-new") => phrase::cli_new(&args[1..]).unwrap_or_else(|e| die(e)),
+        Some("wallet-restore") => phrase::cli_restore(&args[1..]).unwrap_or_else(|e| die(e)),
         Some("voucher") => voucher_cli(&args[1..]),
         Some("address") => {
             let k = genesis::load_wallet_keys(Path::new(&need(&args, "--key"))).unwrap_or_else(|e| die(e));
@@ -645,7 +654,7 @@ fn run_wallet(args: &[String]) {
     let action = args
         .iter()
         .rev()
-        .find(|a| matches!(a.as_str(), "balance" | "send" | "claim" | "received" | "receipt" | "verify-receipt"))
+        .find(|a| matches!(a.as_str(), "balance" | "send" | "claim" | "received" | "receipt" | "verify-receipt" | "move-all"))
         .cloned()
         .unwrap_or_else(|| usage());
 
@@ -775,6 +784,41 @@ fn run_wallet(args: &[String]) {
         }
         online = false; // every tier failed for this submit: treat as offline
         println!("[wallet] offline: tx saved to the outbox and will be submitted next time you're online");
+    }
+
+    if action == "move-all" {
+        // v0.9.8: move every coin to another wallet (e.g. a new recovery-phrase wallet), one tx per 2 notes.
+        let to = Address::from_hex(&need(args, "--to")).unwrap_or_else(|| die("bad --to address"));
+        if to == w.address() {
+            die("--to is this same wallet; nothing was sent");
+        }
+        let fee = flag(args, "--fee").map_or(net::MIN_RELAY_FEE, |f| parse_ltns(&f).unwrap_or_else(|| die("bad --fee")));
+        if fee < net::MIN_RELAY_FEE {
+            die(format!("fee below relay minimum {}", fmt_ltns(net::MIN_RELAY_FEE)));
+        }
+        if !online {
+            die("move-all needs the network (it sends several transactions at once); nothing was sent");
+        }
+        if !outbox.is_empty() {
+            die("this wallet still has unconfirmed sends; wait until they are mined (balance shows pending sends 0), then run move-all again");
+        }
+        let txs = w.move_all(&ps, &chain.state.tree, &to, fee, &mut net::os_rng()).unwrap_or_else(|e| die(format!("nothing to move ({e:?})")));
+        let moved: u64 = txs.iter().map(|t| t.1).sum();
+        println!("[wallet] moving {} LTNS in {} transaction(s), fee {} each", fmt_ltns(moved), txs.len(), fmt_ltns(fee));
+        for (tx, amount, note) in &txs {
+            let rec = receipt::SentRecord { tx_id: tx.id(), value: *amount, owner: to.owner, blind: note.blind, payment_id: wallet::NO_PAYMENT_ID };
+            let _ = receipt::append_sent(&key_path.with_extension("sent"), &rec);
+            outbox.push(tx.clone());
+        }
+        write_bincode(&outbox_path, &outbox);
+        let sent = txs.iter().filter(|(tx, _, _)| rt.block_on(net::submit_tx(&transport, &peers, tx)).is_ok()).count();
+        println!(
+            "[wallet] submitted {sent} of {} ({}); pending until mined. Any not submitted are in the outbox and are resent next time you run this wallet.",
+            txs.len(),
+            tier_summary(&transport)
+        );
+        println!("[wallet] keep this old wallet file until the new wallet shows the coins. Free-claim tranches that unlock later still arrive here: run move-all again after they do.");
+        return;
     }
 
     // Tier 4/5: while offline, queue every unmined outbox tx into a RelayStore and push it

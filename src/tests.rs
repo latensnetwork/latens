@@ -538,6 +538,42 @@ fn pending_offline_sends_are_excluded_from_balance() {
     assert_eq!(alice.balance(), 0, "the only note is pending in an unmined tx");
 }
 
+#[test]
+fn move_all_sends_every_note_to_a_phrase_wallet() {
+    let ps = real_ps();
+    let w = world();
+    let mut c = Blockchain::new(ps.clone(), w.spec.clone()).unwrap();
+    let mut rng = crate::net::os_rng();
+    // An 'old' wallet with three notes (one tx can spend at most two, so moving them needs two txs).
+    let old_keys = crate::wallet::Keys::from_seed("move-all old wallet");
+    let mut alice = Wallet::new(w.alice.clone());
+    alice.sync(&c);
+    let tx1 = alice.send(&ps, &c.state.tree, &old_keys.address(), 10 * LTNS, LTNS / 1000, &mut rng).unwrap();
+    step(&w, &mut c, vec![tx1], G0 + SLOT);
+    for (i, amt) in [20 * LTNS, 30 * LTNS].into_iter().enumerate() {
+        alice.sync(&c);
+        let tx = alice.send(&ps, &c.state.tree, &old_keys.address(), amt, LTNS / 1000, &mut rng).unwrap();
+        step(&w, &mut c, vec![tx], G0 + SLOT * (2 + i as u64));
+    }
+    let mut bob = Wallet::new(old_keys.clone());
+    bob.sync(&c);
+    assert_eq!(bob.balance(), 60 * LTNS as u128);
+    let new_keys = crate::phrase::keys_from_entropy(&[9u8; 32]);
+    let fee = crate::net::MIN_RELAY_FEE;
+    let txs = bob.move_all(&ps, &c.state.tree, &new_keys.address(), fee, &mut rng).unwrap();
+    assert_eq!(txs.len(), 2, "3 notes -> 2 transactions");
+    step(&w, &mut c, txs.iter().map(|t| t.0.clone()).collect(), G0 + SLOT * 5);
+    bob.sync(&c);
+    let mut fresh = Wallet::new(new_keys);
+    fresh.sync(&c);
+    assert_eq!(bob.balance(), 0, "old wallet is empty");
+    assert_eq!(fresh.balance(), 60 * LTNS as u128 - 2 * fee as u128, "everything arrived, minus one fee per tx");
+    // and the phrase wallet can spend what it received
+    let back = fresh.send(&ps, &c.state.tree, &w.alice.address(), LTNS, fee, &mut rng).unwrap();
+    step(&w, &mut c, vec![back], G0 + SLOT * 6);
+    assert!(c.supply().is_consistent());
+}
+
 // ---------------- offline relay ----------------
 
 fn relay_tx(seed: u64) -> ZKTransaction {
