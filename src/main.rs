@@ -76,6 +76,8 @@ fn usage() -> ! {
                                        key files. No proving keys: Halo2 is transparent.
   latens keygen wallet|validator --out FILE
   latens keygen voucher --out FILE    (the issuer key for early free claims; keep it OFF the validators)
+  latens export-snapshot --genesis G --cache FILE --out FILE
+                                       write a release chain snapshot (final blocks only, all re-validated)
   latens wallet-new --out FILE        new wallet with a 24-word recovery phrase (shown once; you type 3 words back
                                        before the file is written)
   latens wallet-restore --out FILE [--phrase-stdin]
@@ -324,6 +326,7 @@ fn main() {
         Some("dev-init") => dev_init(&args[1..]),
         Some("keygen") => keygen(&args[1..]),
         Some("wallet-encrypt") => wallet_encrypt(&args[1..]),
+        Some("export-snapshot") => export_snapshot(&args[1..]),
         Some("wallet-new") => phrase::cli_new(&args[1..]).unwrap_or_else(|e| die(e)),
         Some("wallet-restore") => phrase::cli_restore(&args[1..]).unwrap_or_else(|e| die(e)),
         Some("voucher") => voucher_cli(&args[1..]),
@@ -622,6 +625,57 @@ fn decode_block(bytes: &[u8]) -> Option<Block> {
     bincode::DefaultOptions::new().with_limit(blocklog::MAX_RECORD as u64).deserialize(bytes).ok()
 }
 
+/// v0.9.9: loads the local chain cache into `chain`, re-validating every block. A wallet with no cache yet
+/// starts from the snapshot shipped with the release (network/chain-snapshot.bin next to genesis.json), so
+/// it only downloads the blocks made after the release. The snapshot is checked exactly like the cache:
+/// a wrong or damaged file only costs time, never safety. Prints how long the check took.
+fn restore_cached_chain(chain: &mut Blockchain, cache: &Path, genesis: &Path, label: &str) -> usize {
+    let mut blocks: Vec<Block> = read_bincode(cache).unwrap_or_default();
+    let mut from = "cache";
+    if blocks.is_empty() {
+        let snap = genesis.with_file_name("chain-snapshot.bin");
+        if let Some(b) = read_bincode::<Vec<Block>>(&snap).filter(|b| !b.is_empty()) {
+            println!("[{label}] first start: checking the {} blocks shipped with this release, then downloading only newer ones", b.len());
+            blocks = b;
+            from = "release snapshot";
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let mut n = 0usize;
+    for b in &blocks {
+        if chain.apply_block(b, net::now_secs()).is_err() {
+            eprintln!("[{label}] {from} diverged at height {}; ignoring the rest", b.header.block_number);
+            break;
+        }
+        n += 1;
+    }
+    if n > 0 {
+        eprintln!("[{label}] checked {n} block(s) from the {from} in {:.1} s", t0.elapsed().as_secs_f64());
+    }
+    n
+}
+
+/// `latens export-snapshot --genesis G --cache FILE --out FILE`: writes a release snapshot from a synced
+/// wallet cache: every block re-validated, and only FINAL blocks (no reorg can change them).
+fn export_snapshot(args: &[String]) {
+    let genesis = PathBuf::from(need(args, "--genesis"));
+    let out = PathBuf::from(need(args, "--out"));
+    let ps = proof_system();
+    let mut chain = load_chain(&genesis, &ps);
+    let n = restore_cached_chain(&mut chain, Path::new(&need(args, "--cache")), &genesis, "snapshot");
+    if n == 0 {
+        die("the cache holds no valid blocks");
+    }
+    let fin = chain.finalized_height() as usize;
+    let blocks = chain.blocks[1..=fin].to_vec();
+    write_bincode(&out, &blocks);
+    let back: Vec<Block> = read_bincode(&out).unwrap_or_default();
+    if back.len() != blocks.len() {
+        die("could not write the snapshot");
+    }
+    println!("wrote {} final block(s) (height 1 to {fin}, tip hash {}) to {}", blocks.len(), hex::encode(chain.hash_at(fin as u64).unwrap_or_default()), out.display());
+}
+
 fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     use bincode::Options;
     let bytes = std::fs::read(path).ok()?;
@@ -659,13 +713,7 @@ fn run_wallet(args: &[String]) {
         .unwrap_or_else(|| usage());
 
     // 1. Re-verify the cached chain (never trust the cache file blindly).
-    let cached: Vec<Block> = read_bincode(&cache).unwrap_or_default();
-    for b in &cached {
-        if chain.apply_block(b, net::now_secs()).is_err() {
-            eprintln!("[wallet] cache diverged at height {}; ignoring the rest", b.header.block_number);
-            break;
-        }
-    }
+    restore_cached_chain(&mut chain, &cache, Path::new(&need(args, "--genesis")), "wallet");
     let rt = runtime();
 
     // 2. Catch up (I2P -> Yggdrasil -> Tor); every block is fully validated.
@@ -911,13 +959,7 @@ fn load_synced_chain(args: &[String], cache: &Path) -> Blockchain {
     let clearnet_sync = clearnet_args(args, false).map(|c| clearnet::ClearnetSync::new(c.peers));
     let transport = net::Transport::new(wallet_transport_args(args));
     let peers = accepted_peers(&transport, flags(args, "--peer"));
-    let cached: Vec<Block> = read_bincode(cache).unwrap_or_default();
-    for b in &cached {
-        if chain.apply_block(b, net::now_secs()).is_err() {
-            eprintln!("[watch] cache diverged at height {}; ignoring the rest", b.header.block_number);
-            break;
-        }
-    }
+    restore_cached_chain(&mut chain, cache, Path::new(&need(args, "--genesis")), "watch");
     if peers.is_empty() {
         eprintln!("[watch] no --peer given: using the cached chain only");
     } else {

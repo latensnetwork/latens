@@ -365,6 +365,8 @@ def parse_invoice(s: str) -> Optional[dict]:
         k, sep, v = kv.partition("=")
         if not sep or k not in ("amount", "id") or out[k] is not None:
             return None                               # unknown, empty or repeated field: refuse rather than guess
+        if k == "amount" and v.startswith("."):
+            v = "0" + v                               # some wallets write ".3" for 0.3
         if k == "amount" and not (AMOUNT_RE.match(v) and Decimal(v) > 0):
             return None
         if k == "id" and not (REF_RE.match(v) and v not in ACTIONS):
