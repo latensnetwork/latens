@@ -808,6 +808,61 @@ fn failed_reorg_leaves_the_chain_untouched() {
 }
 
 #[test]
+fn unsigned_junk_branch_is_refused_before_any_finality_work() {
+    // Regression for FUZZ2 F1: an unsigned branch forking below our finalized height must be
+    // refused by the cheap signature gate, before `finalized_height()` (up to 1,024 signature
+    // checks under the chain lock) is computed. Seeing BadSignature, not BeyondFinality,
+    // proves the order.
+    let w = world();
+    let mut a = mock_chain(&w);
+    let mut ts = G0;
+    for _ in 0..(FINALITY_DEPTH + 10) {
+        ts = step_at(&w, &mut a, ts + SLOT).header.timestamp;
+    }
+    let fork = 3u64;
+    assert!(fork < a.finalized_height());
+    let mut prev = a.hash_at(fork).unwrap();
+    let mut branch = Vec::new();
+    for h in (fork + 1)..=(a.tip_height() + 1) {
+        let mut b = a.blocks[1].clone();
+        b.header.block_number = h;
+        b.header.parent_hash = prev;
+        b.header.validator_signature = vec![7u8; 64];
+        prev = b.header.block_hash();
+        branch.push(b);
+    }
+    let before = (a.tip_hash(), a.state.state_root(), a.blocks.len());
+    let err = a.reorg(fork, &branch, far_future()).unwrap_err();
+    assert_eq!(err, ReorgError::InvalidBlock { height: fork + 1, err: BlockError::BadSignature });
+    assert_eq!(before, (a.tip_hash(), a.state.state_root(), a.blocks.len()));
+}
+
+#[test]
+fn plain_extension_reorg_is_all_or_nothing() {
+    // Regression for FUZZ2 F2: a "reorg" that only extends our tip must leave the chain
+    // unchanged when a later block of the branch is invalid.
+    let w = world();
+    let mut a = mock_chain(&w);
+    let mut ts0 = G0;
+    for _ in 0..5 {
+        ts0 = step_at(&w, &mut a, ts0 + SLOT).header.timestamp;
+    }
+    let mut b = mock_chain(&w);
+    for blk in &a.blocks[1..] {
+        b.apply_block(blk, far_future()).unwrap();
+    }
+    let ts = a.tip().header.timestamp;
+    let x1 = step_at(&w, &mut b, ts + SLOT);
+    let mut x2 = step_at(&w, &mut b, x1.header.timestamp + SLOT);
+    x2.header.fees += 1;
+    resign(&w, &b, &mut x2);
+    let before = (a.tip_hash(), a.state.state_root(), a.blocks.len(), a.total_released, a.total_burned);
+    let tip = a.tip_height();
+    assert!(matches!(a.reorg(tip, &[x1, x2], far_future()), Err(ReorgError::InvalidBlock { .. })));
+    assert_eq!(before, (a.tip_hash(), a.state.state_root(), a.blocks.len(), a.total_released, a.total_burned));
+}
+
+#[test]
 fn finality_depth_and_checkpoints_block_deep_forks() {
     let w = world();
     let (mut a, mut b, shared) = forked_pair(&w, 3);
@@ -1221,6 +1276,148 @@ mod hybrid_e2e {
         net::sync_chain_hybrid(&t, &[onion('c')], None, &mut ours).await.unwrap();
         assert_eq!(ours.tip_hash(), want);
         assert_eq!(ours.tip_height(), 11);
+    }
+
+    // ======================= security review (Dec 2026) regression tests, test-only =======================
+
+    /// Serves `chain` on a raw loopback listener with the clearnet sync protocol, but with a
+    /// tampered BODY (one extra mint) under the genuine header (so the header hash still
+    /// matches what the overlay vouched for).
+    async fn rt2_tampering_clearnet_server(chain: Blockchain) -> SocketAddr {
+        let addr = free_port();
+        let l = TcpListener::bind(addr).await.unwrap();
+        let chain = Arc::new(chain);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let chain = chain.clone();
+                tokio::spawn(async move {
+                    while let Ok((m, _)) = net::read_msg(&mut s).await {
+                        let reply = match m {
+                            Msg::GetTip => Msg::Tip { height: chain.tip_height(), hash: chain.tip_hash() },
+                            Msg::GetBlocks { from_height } => Msg::Blocks(
+                                chain.blocks.iter().skip(from_height as usize).take(2).cloned().map(|mut b| {
+                                    b.mints.push(MintOutput { kind: MintKind::FeeReward, value: 1, owner: [0; 32] });
+                                    b
+                                }).collect(),
+                            ),
+                            _ => return,
+                        };
+                        if net::write_msg(&mut s, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// RT2-01: a clearnet sync peer (or anyone on the path: the clearnet lane is plain,
+    /// unauthenticated TCP) serves genuine headers with a tampered body. fetch_verified only
+    /// compares header hashes, so the block passes, then fails apply_block, and
+    /// sync_chain_hybrid returns Err for the WHOLE sync (no overlay fallback, peer not benched):
+    /// every hybrid-mode wallet run reports "network unreachable" and goes offline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rt2_01_tampered_clearnet_body_is_benched_and_sync_finishes_over_overlay() {
+        let w = world();
+        let mut honest = mock_chain(&w);
+        grow(&w, &mut honest, 20);
+        let copy = {
+            let mut c = mock_chain(&w);
+            for b in &honest.blocks[1..] {
+                c.apply_block(b, b.header.timestamp).unwrap();
+            }
+            c
+        };
+        let (socks, _) = start_node(honest, false).await;
+        let evil_cn = rt2_tampering_clearnet_server(copy).await;
+        let t = client_transport(socks);
+        let cn = ClearnetSync::new(vec![evil_cn]);
+        for round in 0..2 {
+            let mut chain = mock_chain(&w);
+            // Regression for RT2-01: the tampered body is caught (peer benched) and the wallet
+            // still syncs fully over the overlay instead of going offline.
+            let r = net::sync_chain_hybrid(&t, &[onion('d')], Some(&cn), &mut chain).await;
+            assert!(r.is_ok(), "round {round}: sync must finish over the overlay: {r:?}");
+            assert_eq!(chain.tip_height(), 20, "round {round}: wallet fully synced");
+        }
+        assert!(cn.stats(&evil_cn).mismatches >= 1, "the tampering clearnet peer must be benched");
+    }
+
+    /// Fake overlay peer: claims a much higher tip, agrees with our genesis hash only, then
+    /// serves big UNSIGNED junk blocks (2 per reply, ~1.9 MB each) for as long as asked.
+    async fn rt2_junk_overlay_peer(genesis_hash: Hash, served: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
+        let addr = free_port();
+        let l = TcpListener::bind(addr).await.unwrap();
+        let junk_tx = ZKTransaction {
+            anchor: [0; 32],
+            nullifiers: [[0; 32], [0; 32]],
+            output_commitments: [[0; 32], [0; 32]],
+            memos: [vec![], vec![]],
+            serialized_proof: vec![0xAB; 1_900_000],
+            priority_fee: 0,
+        };
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let (junk_tx, served) = (junk_tx.clone(), served.clone());
+                tokio::spawn(async move {
+                    while let Ok((m, _)) = net::read_msg(&mut s).await {
+                        let reply = match m {
+                            Msg::GetTip => Msg::Tip { height: 1_000_000, hash: [9; 32] },
+                            Msg::GetHashes { from_height, count } => Msg::Hashes {
+                                from_height,
+                                hashes: (0..count as usize).map(|i| if i == 0 { genesis_hash } else { [i as u8; 32] }).collect(),
+                            },
+                            Msg::GetBlocks { from_height } | Msg::GetBlocksMany { from_height, .. } => {
+                                let mk = |h: u64| Block {
+                                    header: BlockHeader {
+                                        block_number: h, parent_hash: [0; 32], state_root: [0; 32], tx_root: [0; 32],
+                                        timestamp: 0, fees: 0, burned: 0, vault_released: 0, total_released: 0,
+                                        total_burned: 0, mint_root: [0; 32], evidence_root: [0; 32], claims_root: [0; 32],
+                                        validator_signature: vec![0; 64],
+                                    },
+                                    transactions: vec![junk_tx.clone()],
+                                    mints: vec![], evidence: vec![], claims: vec![],
+                                };
+                                served.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                                Msg::Blocks(vec![mk(from_height), mk(from_height + 1)])
+                            }
+                            _ => return,
+                        };
+                        if net::write_msg(&mut s, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// RT2-02: fork resolution (`fetch_fork`, used by every node's resolve_fork and by wallets)
+    /// downloads the WHOLE competing branch into memory before checking a single signature or
+    /// parent link: at least 2*FINALITY_DEPTH = 128 blocks, up to the reorg window (1,024)
+    /// when the chain is not majority-final. Here: ~243 MB of unsigned junk from one peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rt2_02_fetch_fork_refuses_unsigned_junk_branch_as_it_arrives() {
+        // Regression for RT2-02: a peer streaming an unsigned junk branch is refused at the
+        // first block, instead of us holding ~2 x FINALITY_DEPTH junk blocks (>200 MB) in memory.
+        let w = world();
+        let mut ours = mock_chain(&w);
+        grow(&w, &mut ours, 5);
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = rt2_junk_overlay_peer(ours.hash_at(0).unwrap(), served.clone()).await;
+        let socks = socks_proxy(peer).await;
+        let t = client_transport(socks);
+        let (start, hashes) = net::reorg_window(&ours);
+        let sig = ours.validator_sig_check();
+        let r = net::fetch_fork(&t, &onion('e'), start, &hashes, 1_000_000, &sig).await;
+        let n = served.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!("RT2-02 fixed: fetch_fork -> {:?}, junk block batches served before refusing: {n}", r.as_ref().map(|o| o.as_ref().map(|x| x.1.len())));
+        assert!(r.is_err(), "junk branch must be refused while downloading");
+        assert!(n <= 2, "should stop at the first junk block, served {n} batches");
     }
 }
 

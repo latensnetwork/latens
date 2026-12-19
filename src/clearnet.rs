@@ -250,7 +250,14 @@ impl ClearnetSync {
                     if i == expected.len() {
                         break;
                     }
-                    if b.header.block_number != from_height + i as u64 || b.header.block_hash() != expected[i] {
+                    // The header hash alone doesn't cover the body: also check that the txs,
+                    // mints, evidence and claims are the ones the signed header commits to, so a
+                    // peer (or anyone on this plain-TCP path) can't swap in a different body.
+                    let body_ok = crate::chain::compute_tx_root(&b.transactions) == b.header.tx_root
+                        && crate::chain::compute_mint_root(&b.mints) == b.header.mint_root
+                        && crate::chain::compute_evidence_root(&b.evidence) == b.header.evidence_root
+                        && crate::chain::compute_claims_root(&b.claims) == b.header.claims_root;
+                    if b.header.block_number != from_height + i as u64 || b.header.block_hash() != expected[i] || !body_ok {
                         eprintln!(
                             "[clearnet] {peer} served block {} that doesn't match the overlay-vouched chain; benched for {BENCH_SECS}s",
                             b.header.block_number
