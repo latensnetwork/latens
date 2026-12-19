@@ -41,16 +41,16 @@ pub fn format_request(to: &Address, amount: Option<u64>, id: Option<&PaymentId>)
         q.push(format!("id={}", format_payment_id(i)));
     }
     if q.is_empty() {
-        format!("{REQUEST_PREFIX}{}", to.to_hex())
+        format!("{REQUEST_PREFIX}{}", to.to_text())
     } else {
-        format!("{REQUEST_PREFIX}{}?{}", to.to_hex(), q.join("&"))
+        format!("{REQUEST_PREFIX}{}?{}", to.to_text(), q.join("&"))
     }
 }
 
 pub fn parse_request(s: &str) -> Option<PayRequest> {
     let rest = s.trim().strip_prefix(REQUEST_PREFIX)?;
     let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let to = Address::from_hex(addr)?;
+    let to = Address::parse(addr)?;
     let mut amount = None;
     let mut id = None;
     for kv in query.split('&').filter(|kv| !kv.is_empty()) {

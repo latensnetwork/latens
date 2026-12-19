@@ -74,14 +74,29 @@ const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// (measured proof ~3.2 KB, capped at zk::MAX_PROOF_BYTES = 4 KiB, + 2 memos + 5 field
 /// elements), so 6 KiB fits every legitimate tx with headroom.
 pub(crate) const TX_FRAME_BYTES: usize = 6 * 1024;
-const MAX_TX_FRAME: usize = TX_FRAME_BYTES; // a tx/stem message never legitimately exceeds this
+/// v0.10: with hybrid (post-quantum) memos a tx is ~6.0 KiB (at most ~6.6 KiB), so once the
+/// chain's next block needs them (chain::HYBRID_MEMOS_NEXT) these frames are padded to 8 KiB.
+pub(crate) const TX_FRAME_BYTES_HYBRID: usize = 8 * 1024;
+const MAX_TX_FRAME: usize = TX_FRAME_BYTES_HYBRID; // a tx/stem message never legitimately exceeds this
+
+/// The size every tx-sized frame is padded to right now.
+pub(crate) fn tx_frame_bytes() -> usize {
+    if crate::chain::HYBRID_MEMOS_NEXT.load(std::sync::atomic::Ordering::Relaxed) {
+        TX_FRAME_BYTES_HYBRID
+    } else {
+        TX_FRAME_BYTES
+    }
+}
 const MAX_PEERS: usize = 256;
-const BLOCKS_PER_RESPONSE: usize = 2; // 2 * ~1.5 MB worst case (400 txs) stays under MAX_FRAME
+/// At most 2 blocks per `GetBlocks` reply (older peers refuse more). Two full blocks of
+/// hybrid-memo txs (v0.10, up to ~2.7 MiB each) would pass MAX_FRAME, so the reply stops at
+/// BATCH_BYTE_BUDGET like a batch reply (the first block is always sent).
+const BLOCKS_PER_RESPONSE: usize = 2;
 /// Blocks per `GetBlocksMany` reply. Most blocks are small or empty, so a first sync over a
 /// slow overlay needs ~30x fewer round trips than with BLOCKS_PER_RESPONSE.
 const MAX_BLOCKS_PER_BATCH: usize = 64;
 /// A `GetBlocksMany` reply stops adding blocks once its encoded size would pass this (the
-/// first block is always sent, and one block is at most ~1.6 MiB). Well under MAX_FRAME.
+/// first block is always sent, and one block is at most ~2.7 MiB). Under MAX_FRAME.
 const BATCH_BYTE_BUDGET: usize = 3 * 1024 * 1024;
 const FANOUT: usize = 8;
 /// Below this slot time, blocks routinely take longer than a slot to cross Tor/I2P
@@ -168,7 +183,7 @@ pub fn encode_frame(msg: &Msg) -> io::Result<Vec<u8>> {
     let body = codec().serialize(msg).map_err(invalid)?;
     let mut total = bucket_for(4 + body.len());
     if matches!(msg, Msg::Cover(_) | Msg::Stem { .. } | Msg::Tx(_) | Msg::Relay { .. }) {
-        total = total.max(TX_FRAME_BYTES);
+        total = total.max(tx_frame_bytes());
     }
     if total > MAX_FRAME {
         return Err(invalid("message too large"));
@@ -489,27 +504,33 @@ pub(crate) fn serve_sync(chain: &Blockchain, msg: &Msg, lag: u64) -> Option<Msg>
             let start = usize::try_from(*from_height).unwrap_or(usize::MAX);
             let end = usize::try_from(visible).unwrap_or(usize::MAX).saturating_add(1);
             let take = end.saturating_sub(start).min(BLOCKS_PER_RESPONSE);
-            Some(Msg::Blocks(chain.blocks.iter().skip(start).take(take).cloned().collect()))
+            Some(Msg::Blocks(blocks_within_budget(chain, start, take)))
         }
         Msg::GetBlocksMany { from_height, max } => {
             let start = usize::try_from(*from_height).unwrap_or(usize::MAX);
             let end = usize::try_from(visible).unwrap_or(usize::MAX).saturating_add(1);
             let cap = (*max as usize).clamp(1, MAX_BLOCKS_PER_BATCH);
             let take = end.saturating_sub(start).min(cap);
-            let mut out: Vec<Block> = Vec::new();
-            let mut bytes = 0usize;
-            for b in chain.blocks.iter().skip(start).take(take) {
-                let n = codec().serialized_size(b).unwrap_or(u64::MAX) as usize;
-                if !out.is_empty() && bytes.saturating_add(n) > BATCH_BYTE_BUDGET {
-                    break;
-                }
-                bytes = bytes.saturating_add(n);
-                out.push(b.clone());
-            }
-            Some(Msg::Blocks(out))
+            Some(Msg::Blocks(blocks_within_budget(chain, start, take)))
         }
         _ => None,
     }
+}
+
+/// Up to `take` blocks from `start`, stopping before the reply passes BATCH_BYTE_BUDGET (the
+/// first block is always included, and one block always fits in MAX_FRAME).
+fn blocks_within_budget(chain: &Blockchain, start: usize, take: usize) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::new();
+    let mut bytes = 0usize;
+    for b in chain.blocks.iter().skip(start).take(take) {
+        let n = codec().serialized_size(b).unwrap_or(u64::MAX) as usize;
+        if !out.is_empty() && bytes.saturating_add(n) > BATCH_BYTE_BUDGET {
+            break;
+        }
+        bytes = bytes.saturating_add(n);
+        out.push(b.clone());
+    }
+    out
 }
 
 // ------------------------------------------------------------
@@ -665,8 +686,8 @@ pub async fn fetch_fork(
     Ok(Some((fork_height, branch)))
 }
 
-/// Most a competing branch may weigh while it is downloaded for fork choice (far more than
-/// any honest branch of up to 2 x FINALITY_DEPTH blocks).
+/// Most a competing branch may weigh while it is downloaded for fork choice (about 90 full
+/// hybrid blocks; ordinary blocks are far smaller).
 pub const MAX_FORK_BRANCH_BYTES: u64 = 256 << 20;
 
 /// Our hashes from `max(finalized, tip - FINALITY_DEPTH)` to the tip (the reorg-able window).
@@ -2092,12 +2113,22 @@ mod tests {
             b.read_to_end(&mut buf).await.unwrap();
             buf.len()
         }
-        let cover = wire_len(&Msg::Cover(vec![0u8; COVER_PAYLOAD])).await;
-        let stem = wire_len(&Msg::Stem { tx: dummy_tx(), hops: 0 }).await;
-        let tx = wire_len(&Msg::Tx(dummy_tx())).await;
+        // Another test in this process may switch the padding to the hybrid size at any
+        // moment (it only ever switches once), so measure again if it moved mid-way.
+        let mut sizes = (0, 1, 2);
+        for _ in 0..3 {
+            let cover = wire_len(&Msg::Cover(vec![0u8; COVER_PAYLOAD])).await;
+            let stem = wire_len(&Msg::Stem { tx: dummy_tx(), hops: 0 }).await;
+            let tx = wire_len(&Msg::Tx(dummy_tx())).await;
+            sizes = (cover, stem, tx);
+            if cover == stem && cover == tx {
+                break;
+            }
+        }
+        let (cover, stem, tx) = sizes;
         assert_eq!(cover, stem);
         assert_eq!(cover, tx);
-        assert_eq!(cover, 4 + TX_FRAME_BYTES);
+        assert!(cover == 4 + TX_FRAME_BYTES || cover == 4 + TX_FRAME_BYTES_HYBRID, "cover frame {cover}");
     }
 
     #[tokio::test]
@@ -2262,7 +2293,7 @@ mod rt2_poc_net {
             anchor: c.state.state_root(),
             nullifiers: [fr_to_bytes(&Fr::from(seed * 4 + 1)), fr_to_bytes(&Fr::from(seed * 4 + 2))],
             output_commitments: [fr_to_bytes(&Fr::from(seed * 4 + 3)), fr_to_bytes(&Fr::from(seed * 4 + 4))],
-            memos: [vec![0u8; crate::wallet::MEMO_LEN], vec![0u8; crate::wallet::MEMO_LEN]],
+            memos: [vec![0u8; crate::wallet::MEMO_LEN_V1], vec![0u8; crate::wallet::MEMO_LEN_V1]],
             serialized_proof: vec![0u8; 128],
             priority_fee: MIN_RELAY_FEE,
         }

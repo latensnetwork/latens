@@ -1,4 +1,13 @@
-# Latens v0.9.10 (Mainnet Beta, unaudited)
+> [!WARNING]
+> **This is the `v0.10-testnet` branch: TESTNET ONLY. Test coins have no value.**
+> v0.10 adds hybrid quantum-resistant payment notes (ML-KEM-768 + X25519). It runs only on the public test network
+> `latens-testnet-pq-1` (genesis and peers in `network-testnet/`); the switch to the new notes is at block 20,000.
+> It is unaudited test software, and the rest of this README still describes the current Mainnet Beta release.
+> The real wallet (Mainnet Beta) is on the `main` branch and under Releases.
+> Downloads, faucet and bug bounty: https://latensnetwork.com/testnet
+> Security problems: email support@latensnetwork.com privately first, please don't open a public issue.
+
+# Latens v0.9.9 (Mainnet Beta, unaudited)
 
 A shielded-payment blockchain node: Zcash-style 2-in/2-out private transactions,
 a 4-tier network transport stack (I2P -> Yggdrasil -> Tor -> Bluetooth, plus an optional

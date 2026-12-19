@@ -71,7 +71,7 @@ fn usage() -> ! {
                                        One-click mode for the release packages: starts the
                                        bundled Tor, then the wallet app in your browser (or
                                        hosts the network). --text = old text menu.
-  latens dev-init --dir D [--validators 3] [--slot-secs 30]
+  latens dev-init --dir D [--validators 3] [--slot-secs 30] [--chain-id latens-devnet]
                                        Write a devnet genesis.json plus validator / wallet
                                        key files. No proving keys: Halo2 is transparent.
   latens keygen wallet|validator --out FILE
@@ -85,7 +85,7 @@ fn usage() -> ! {
   latens wallet-encrypt --key FILE    protect a wallet key file with a passphrase (asks twice; keeps a plain backup
                                        until you delete it; commands then ask for the passphrase, or read one line
                                        from standard input with --passphrase-stdin)
-  latens address --key WALLET_FILE
+  latens address --key WALLET_FILE [--long | --all]   short address; --long = quantum-safe one (v0.10)
   latens invoice (--key WALLET_FILE | --to ADDRESS) [--amount 5] [--id trade-5|auto]
                                        Prints a payment request: latens:ADDRESS?amount=5&id=trade-5
                                        (the id rides inside the encrypted memo; 1-16 letters/digits . _ -)
@@ -315,7 +315,15 @@ fn proof_system() -> Arc<ProofSystem> {
 
 fn load_chain(genesis: &Path, ps: &Arc<ProofSystem>) -> Blockchain {
     let spec = GenesisFile::load(genesis).and_then(|g| g.to_spec()).unwrap_or_else(|e| die(e));
-    Blockchain::new(ps.clone(), spec).unwrap_or_else(|e| die(format!("bad genesis: {e:?}")))
+    let mut chain = Blockchain::new(ps.clone(), spec).unwrap_or_else(|e| die(format!("bad genesis: {e:?}")));
+    // v0.10 test chains only: the height from which memos must be hybrid (post-quantum).
+    // Mainnet refuses this; its height is fixed in the code.
+    if let Ok(v) = std::env::var("LATENS_HYBRID_MEMO_HEIGHT") {
+        let h: u64 = v.trim().parse().unwrap_or_else(|_| die("LATENS_HYBRID_MEMO_HEIGHT must be a block height"));
+        chain.set_hybrid_memo_height(h).unwrap_or_else(|e| die(e));
+        eprintln!("[chain] test chain: hybrid (post-quantum) memos from block {h}");
+    }
+    chain
 }
 
 fn main() {
@@ -332,7 +340,22 @@ fn main() {
         Some("voucher") => voucher_cli(&args[1..]),
         Some("address") => {
             let k = genesis::load_wallet_keys(Path::new(&need(&args, "--key"))).unwrap_or_else(|e| die(e));
-            println!("{}", k.address().to_hex());
+            // Short (128 hex) by default, as before: claims and older wallets use it.
+            // `--long` prints the v0.10 quantum-safe address (fingerprint on stderr);
+            // `--all` prints "short ..", "long .." and "fingerprint .." lines (for the app).
+            let a = k.address();
+            if args.iter().any(|x| x == "--all") {
+                println!("short {}\nlong {}\nfingerprint {}", a.to_hex(), a.to_text(), a.fingerprint());
+            } else if args.iter().any(|x| x == "--long") {
+                println!("{}", a.to_text());
+                eprintln!("fingerprint {}", a.fingerprint());
+            } else {
+                println!("{}", a.to_hex());
+                eprintln!(
+                    "note: this is the SHORT address (no typo check, payments to it are not quantum-safe). \
+                     For people paying you, give the long one: latens address --key ... --long"
+                );
+            }
         }
         Some("node") => run_node(&args[1..]),
         Some("wallet") => run_wallet(&args[1..]),
@@ -387,7 +410,7 @@ fn voucher_cli(args: &[String]) {
     if sk.verifying_key() != spec.voucher_key {
         die("--key is not the voucher key in this genesis file");
     }
-    let owner = Address::from_hex(&need(args, "--owner")).unwrap_or_else(|| die("bad --owner address"));
+    let owner = Address::parse(&need(args, "--owner")).unwrap_or_else(|| die("bad --owner address"));
     let owner_bytes = zk::fr_to_bytes(&owner.owner);
     let mut id = [0u8; 32];
     getrandom::getrandom(&mut id).expect("os randomness");
@@ -452,6 +475,11 @@ fn dev_init(args: &[String]) {
     let dir = PathBuf::from(need(args, "--dir"));
     let n: usize = flag(args, "--validators").and_then(|s| s.parse().ok()).unwrap_or(3);
     let slot_secs: u64 = flag(args, "--slot-secs").and_then(|s| s.parse().ok()).unwrap_or(30);
+    // Default stays the local devnet; the public v0.10 testnet uses --chain-id latens-testnet-pq-1.
+    let chain_id = flag(args, "--chain-id").unwrap_or_else(|| "latens-devnet".to_string());
+    if chain_id == crate::chain::MAINNET_CHAIN_ID || chain_id.is_empty() || chain_id.len() > 64 {
+        die("--chain-id must be a test chain name (not mainnet's)");
+    }
     if n == 0 || n > 100 || slot_secs == 0 {
         usage();
     }
@@ -472,7 +500,7 @@ fn dev_init(args: &[String]) {
     let bob = new_wallet_file(&dir.join("bob.wallet"));
     let voucher = new_validator_file(&dir.join("voucher.key"));
     let g = GenesisFile {
-        chain_id: "latens-devnet".into(),
+        chain_id: chain_id.clone(),
         genesis_time: net::now_secs(),
         slot_secs,
         validators,
@@ -764,6 +792,16 @@ fn run_wallet(args: &[String]) {
         fmt_ltns(w.balance() as u64),
         outbox.len()
     );
+    // v0.10: say when quantum-safe (hybrid) payments start, once a height is scheduled.
+    let hybrid_from = chain.hybrid_memo_height();
+    if hybrid_from != u64::MAX {
+        let next = chain.tip().header.block_number + 1;
+        if next >= hybrid_from {
+            println!("[wallet] quantum-safe payments: on (since block {hybrid_from})");
+        } else {
+            println!("[wallet] quantum-safe payments: start at block {hybrid_from} ({} blocks from now)", hybrid_from - next);
+        }
+    }
 
     if matches!(action.as_str(), "received" | "receipt" | "verify-receipt") {
         match action.as_str() {
@@ -809,6 +847,14 @@ fn run_wallet(args: &[String]) {
 
     if action == "send" {
         let (to, amount, payment_id) = send_target(args);
+        if to.kem_pk.is_none() {
+            // Short addresses have no checksum (a one-character typo is usually another valid
+            // address, and those coins are lost) and get no quantum-safe protection.
+            eprintln!(
+                "[wallet] WARNING: paying a SHORT address. It has no typo check: make sure every character is right \
+                 (better: ask for their long ltnsq... address and compare its fingerprint). Payments to it are not quantum-safe."
+            );
+        }
         let fee = parse_ltns(&need(args, "--fee")).unwrap_or_else(|| die("bad --fee"));
         if fee < net::MIN_RELAY_FEE {
             die(format!("fee below relay minimum {}", fmt_ltns(net::MIN_RELAY_FEE)));
@@ -836,8 +882,8 @@ fn run_wallet(args: &[String]) {
 
     if action == "move-all" {
         // v0.9.8: move every coin to another wallet (e.g. a new recovery-phrase wallet), one tx per 2 notes.
-        let to = Address::from_hex(&need(args, "--to")).unwrap_or_else(|| die("bad --to address"));
-        if to == w.address() {
+        let to = Address::parse(&need(args, "--to")).unwrap_or_else(|| die("bad --to address"));
+        if to.same_wallet(&w.address()) {
             die("--to is this same wallet; nothing was sent");
         }
         let fee = flag(args, "--fee").map_or(net::MIN_RELAY_FEE, |f| parse_ltns(&f).unwrap_or_else(|| die("bad --fee")));
@@ -914,7 +960,7 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
             }
             r.to
         }
-        None => Address::from_hex(&need(args, "--to")).unwrap_or_else(|| die("bad --to address")),
+        None => Address::parse(&need(args, "--to")).unwrap_or_else(|| die("bad --to address")),
     };
     let amount = match (req.as_ref().and_then(|r| r.amount), flag(args, "--amount")) {
         (Some(a), None) => a,
@@ -933,7 +979,7 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
 
 fn invoice_cli(args: &[String]) {
     let to = match flag(args, "--to") {
-        Some(a) => Address::from_hex(&a).unwrap_or_else(|| die("bad --to address")),
+        Some(a) => Address::parse(&a).unwrap_or_else(|| die("bad --to address")),
         None => genesis::load_wallet_keys(Path::new(&need(args, "--key"))).unwrap_or_else(|e| die(e)).address(),
     };
     let amount = flag(args, "--amount").map(|a| parse_ltns(&a).filter(|g| *g > 0).unwrap_or_else(|| die("bad --amount")));
@@ -989,7 +1035,7 @@ fn run_watch(args: &[String]) {
     }
     let raw = need(args, "--view-key");
     let text = if Path::new(&raw).is_file() { std::fs::read_to_string(&raw).unwrap_or_else(|e| die(e)) } else { raw };
-    let vk = wallet::ViewKey::from_text(&text).unwrap_or_else(|| die("that is not a Latens viewing key (it starts with latens-view1:)"));
+    let vk = wallet::ViewKey::from_text(&text).unwrap_or_else(|| die("that is not a Latens viewing key (it starts with latens-view2: or latens-view1:)"));
     let chain = load_synced_chain(args, &cache);
     if action == "received" {
         let list = payments_for(&chain, &vk, None, invoice_flag(args));
@@ -1102,7 +1148,7 @@ fn check_receipt(chain: &Blockchain, args: &[String]) {
     let proof = receipt::PaymentProof::from_text(&text).unwrap_or_else(|| die("that is not a Latens payment proof (it starts with latens-proof1:)"));
     let v = proof.verify(chain).unwrap_or_else(|e| die(e));
     if let Some(a) = flag(args, "--to") {
-        let to = Address::from_hex(&a).unwrap_or_else(|| die("bad --to address"));
+        let to = Address::parse(&a).unwrap_or_else(|| die("bad --to address"));
         if zk::fr_to_bytes(&to.owner) != v.owner {
             die("NOT VALID FOR YOU: this receipt is for a payment to a different wallet, not to --to (this wallet)");
         }

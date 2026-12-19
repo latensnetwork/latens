@@ -27,6 +27,46 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PAGE: &str = include_str!("ui.html");
+const NETWORK_BANNER_MARK: &str = "<!--NETWORK-BANNER-->";
+const NETWORK_NOTE_MARK: &str = "<!--NETWORK-NOTE-->";
+const MAINNET_NOTE: &str = "Mainnet Beta (unaudited). Payments are final. Only use what you can afford to lose.";
+const TESTNET_NOTE: &str = "This is a test network. These coins have no value.";
+const GET_HEADING_MARK: &str = "<!--GET-HEADING-->";
+const GET_NOTE_MARK: &str = "<!--GET-NOTE-->";
+const CLAIM_HIDDEN_MARK: &str = "<!--CLAIM-HIDDEN-->";
+const MAINNET_GET_HEADING: &str = "Buy or receive LTNS";
+const MAINNET_GET_NOTE: &str = "Buy LTNS with SOL at https://buy.latensnetwork.com/ (use your address from the Receive tab), or ask someone who has LTNS to send you some. Send them this request:";
+const TESTNET_GET_HEADING: &str = "Get free test coins";
+const TESTNET_GET_NOTE: &str = "Free test coins come from the Latens faucet bot on Telegram: <b>@LatensFaucetBot</b>. Copy your address from the Receive tab, then send the bot <code>/faucet</code> followed by a space and your address. You get 50 test LTNS, once a day. Test coins have no value. You can also ask someone who has test coins to send you some with this request:";
+const DEVNET_GET_HEADING: &str = "Get test coins";
+const DEVNET_GET_NOTE: &str = "This is a practice network, so there is nothing to buy. The person running the network can send you coins. Send them this request:";
+const TESTNET_BANNER: &str =
+    "<p class=\"testnet-banner\" role=\"alert\"><b>TESTNET</b> &ndash; test coins have no value. Unaudited test software.</p>";
+
+/// The wallet page for this network. Mainnet gets the Mainnet Beta note; every other chain
+/// (the public testnet, practice networks) gets the TESTNET banner and "TESTNET" in the title.
+fn page_for(chain_id: &str) -> String {
+    if chain_id == crate::chain::MAINNET_CHAIN_ID {
+        PAGE.replace(NETWORK_BANNER_MARK, "")
+            .replace(NETWORK_NOTE_MARK, MAINNET_NOTE)
+            .replace(CLAIM_HIDDEN_MARK, "")
+            .replace(GET_HEADING_MARK, MAINNET_GET_HEADING)
+            .replace(GET_NOTE_MARK, MAINNET_GET_NOTE)
+    } else {
+        // Free claims exist only on mainnet (the claim website issues mainnet vouchers).
+        let (heading, note) = if chain_id == crate::chain::TESTNET_CHAIN_ID {
+            (TESTNET_GET_HEADING, TESTNET_GET_NOTE)
+        } else {
+            (DEVNET_GET_HEADING, DEVNET_GET_NOTE)
+        };
+        PAGE.replace(NETWORK_BANNER_MARK, TESTNET_BANNER)
+            .replace(NETWORK_NOTE_MARK, TESTNET_NOTE)
+            .replace(CLAIM_HIDDEN_MARK, " hidden")
+            .replace(GET_HEADING_MARK, heading)
+            .replace(GET_NOTE_MARK, note)
+            .replace("<title>Latens</title>", "<title>Latens TESTNET</title>")
+    }
+}
 const PREFERRED_PORT: u16 = 9780;
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024;
@@ -44,9 +84,14 @@ pub struct NetStatus {
 pub struct Config {
     /// Random per-run secret; part of the URL we open.
     pub token: String,
-    /// This wallet's receiving address (128 hex chars).
+    /// This wallet's short receiving address (128 hex chars): free claims and wallets older
+    /// than v0.10 use it.
     pub address: String,
-    /// The wallet's viewing key (`latens-view1:...`): shown only when the user asks for it.
+    /// The v0.10 long (quantum-safe) address, `ltnsq...`; empty if unknown.
+    pub long_address: String,
+    /// 16-character fingerprint of the long address, e.g. "abcd-efgh-ijkl-mnop".
+    pub fingerprint: String,
+    /// The wallet's viewing key (`latens-view2:...`): shown only when the user asks for it.
     pub view_key: String,
     /// True when this computer holds the network treasury wallet.
     pub host_machine: bool,
@@ -56,6 +101,9 @@ pub struct Config {
     /// Called when the user presses Quit (should stop the routers and exit).
     pub on_quit: Box<dyn Fn() + Send + Sync>,
     pub open_browser: bool,
+    /// The network's chain id (from genesis.json). Anything other than mainnet shows a red
+    /// TESTNET banner and "TESTNET" in the tab title.
+    pub chain_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,8 +188,24 @@ fn is_zero(s: &str) -> bool {
     s.bytes().all(|b| b == b'0' || b == b'.')
 }
 
+/// The shape of a short (128 hex) or long (`ltnsq` + base58) address. The wallet checks the
+/// checksum and keys again before sending.
 pub fn is_address(s: &str) -> bool {
-    s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    let short = s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let long = s.strip_prefix(crate::wallet::LONG_ADDRESS_PREFIX).is_some_and(|b| {
+        (1600..=1800).contains(&b.len())
+            && b.bytes().all(|c| c.is_ascii_alphanumeric() && !b"0OIl".contains(&c))
+    });
+    short || long
+}
+
+/// Hex addresses are sent in lowercase; long addresses are case-sensitive and kept as they are.
+fn normalize_address(s: &str) -> String {
+    if s.len() == 128 {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
 }
 
 fn pct_decode(s: &str) -> String {
@@ -403,8 +467,10 @@ fn state_json(sh: &Shared) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"address\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
+        "{{\"address\":{},\"long_address\":{},\"fingerprint\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
         jstr(&sh.cfg.address),
+        jstr(&sh.cfg.long_address),
+        jstr(&sh.cfg.fingerprint),
         sh.cfg.host_machine,
         nets_json,
         bal,
@@ -604,7 +670,7 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                 "This link is missing its key. Open the address shown in the Latens window.",
             );
         }
-        return respond(&mut s, 200, "text/html; charset=utf-8", PAGE);
+        return respond(&mut s, 200, "text/html; charset=utf-8", &page_for(&sh.cfg.chain_id));
     }
     if !r.path.starts_with("/api/") {
         return respond(&mut s, 404, "text/plain", "not found");
@@ -627,7 +693,7 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
             let fee = form_value(&r.body, "fee").unwrap_or_default();
             let reference = form_value(&r.body, "ref").unwrap_or_default();
             let problem = if !is_address(&to) {
-                Some("That address is not valid. It should be 128 letters and numbers.")
+                Some("That address is not valid. Check that you copied all of it.")
             } else if !is_decimal(&amount) || is_zero(&amount) {
                 Some("Enter an amount greater than zero, like 5 or 0.25.")
             } else if !is_decimal(&fee) {
@@ -641,7 +707,7 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                 return json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(p)));
             }
             let mut args: Vec<String> =
-                vec!["send".into(), "--to".into(), to.to_ascii_lowercase(), "--amount".into(), amount, "--fee".into(), fee];
+                vec!["send".into(), "--to".into(), normalize_address(&to), "--amount".into(), amount, "--fee".into(), fee];
             if !reference.is_empty() {
                 args.push("--invoice".into());
                 args.push(reference);
@@ -650,6 +716,23 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                 json(&mut s, 200, "{\"started\":true}")
             } else {
                 json(&mut s, 409, "{\"error\":\"Another action is still running. Wait for it to finish.\"}")
+            }
+        }
+        ("POST", "/api/check-address") => {
+            // Checks a pasted address fully (checksum, keys) and gives its fingerprint, so the
+            // Review step can show it before anything is sent.
+            let to = form_value(&r.body, "to").unwrap_or_default();
+            match crate::wallet::Address::parse(&to) {
+                Some(a) => json(
+                    &mut s,
+                    200,
+                    &format!("{{\"fingerprint\":{},\"long\":{}}}", jstr(&a.fingerprint()), a.kem_pk.is_some()),
+                ),
+                None => json(
+                    &mut s,
+                    400,
+                    "{\"error\":\"That address is not valid. Check that you copied all of it: a long address is about 1,700 characters and starts with ltnsq.\"}",
+                ),
             }
         }
         ("POST", "/api/claim") => {
@@ -791,6 +874,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn testnet_banner_only_off_mainnet() {
+        let main = page_for(crate::chain::MAINNET_CHAIN_ID);
+        assert!(main.contains(MAINNET_NOTE));
+        assert!(!main.contains("TESTNET") && !main.contains(TESTNET_NOTE) && !main.contains("<!--NETWORK-"));
+        assert!(main.contains("<title>Latens</title>"));
+        assert!(main.contains(MAINNET_GET_NOTE) && main.contains("<div id=\"claim-block\">") && !main.contains("<!--"));
+        let tn = page_for(crate::chain::TESTNET_CHAIN_ID);
+        assert!(tn.contains(TESTNET_GET_NOTE) && tn.contains("@LatensFaucetBot") && !tn.contains("buy.latensnetwork"));
+        assert!(tn.contains("<div id=\"claim-block\" hidden>"));
+        let dev = page_for("latens-devnet");
+        assert!(dev.contains(DEVNET_GET_NOTE) && !dev.contains("LatensFaucetBot") && dev.contains("<div id=\"claim-block\" hidden>"));
+        for id in [crate::chain::TESTNET_CHAIN_ID, "latens-devnet", ""] {
+            let p = page_for(id);
+            assert!(p.contains(TESTNET_BANNER) && p.contains(TESTNET_NOTE), "{id}");
+            assert!(p.contains("<title>Latens TESTNET</title>"), "{id}");
+            assert!(!p.contains(MAINNET_NOTE) && !p.contains("<!--"), "{id}");
+            assert!(p.contains("MINFEE = 1000000n") && p.contains("value=\"0.001\""), "{id}: page fee default must match MIN_RELAY_FEE");
+        }
+    }
+
+    #[test]
     fn claim_website_address_and_puzzle() {
         assert!(is_claim_url("https://latens.example/"));
         assert!(is_claim_url("https://swap.latens.example:8443/claims/"));
@@ -852,6 +956,12 @@ mod tests {
         assert!(is_zero("0") && is_zero("0.000") && !is_zero("0.001"));
         assert!(is_address(&"ab".repeat(64)));
         assert!(!is_address(&"ab".repeat(63)) && !is_address(&"zz".repeat(64)));
+        // v0.10 long addresses: right shape passes here (the wallet checks the checksum).
+        let long = crate::wallet::Keys::generate(&mut crate::net::os_rng()).address().to_text();
+        assert!(is_address(&long));
+        assert_eq!(normalize_address(&long), long, "case is kept");
+        assert_eq!(normalize_address(&"AB".repeat(64)), "ab".repeat(64));
+        assert!(!is_address(&long[..200]) && !is_address(&long.replace('2', "0")));
     }
 
     #[test]
@@ -924,7 +1034,9 @@ mod rt1_poc {
         let cfg = Config {
             token: TOKEN.into(),
             address: "ab".repeat(64),
-            view_key: "latens-view1:dummy".into(),
+            long_address: String::new(),
+            fingerprint: String::new(),
+            view_key: "latens-view2:dummy".into(),
             host_machine: false,
             wallet: Box::new(move |a: &[String]| {
                 calls.lock().unwrap().push(a.to_vec());
@@ -933,6 +1045,7 @@ mod rt1_poc {
             networks: Box::new(Vec::new),
             on_quit: Box::new(|| {}),
             open_browser: false,
+            chain_id: "latens-devnet".into(),
         };
         Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), port })
     }

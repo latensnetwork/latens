@@ -45,7 +45,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 HERE = Path(__file__).resolve().parent
-ADDR_RE = re.compile(r"^[0-9a-fA-F]{128}$")
+# Short (128 hex) or v0.10 long quantum-safe address ("ltnsq" + base58, about 1,700 characters).
+ADDR_RE = re.compile(r"^([0-9a-fA-F]{128}|ltnsq[1-9A-HJ-NP-Za-km-z]{1600,1800})$")
+LONG_ADDR_RE = re.compile(r"ltnsq[1-9A-HJ-NP-Za-km-z]{100,}")
 AMOUNT_RE = re.compile(r"^\d{1,12}(\.\d{1,9})?$")
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$")     # no leading '-' so it can never look like a flag
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -101,8 +103,13 @@ class Cfg:
 
 
 def redact(text: str) -> str:
-    """Hide anything shaped like a key, address or proof (64+ hex characters)."""
-    return LONG_HEX_RE.sub("<hex-redacted>", text or "")
+    """Hide anything shaped like a key, address or proof (64+ hex characters, or a long address)."""
+    return LONG_HEX_RE.sub("<hex-redacted>", LONG_ADDR_RE.sub("<address-redacted>", text or ""))
+
+
+def norm_addr(a: str) -> str:
+    """Hex addresses compare in lowercase; long addresses are case-sensitive and stay as they are."""
+    return a if a.startswith("ltnsq") else a.lower()
 
 
 def clean_lines(text: str, limit: int = 12) -> List[str]:
@@ -327,7 +334,7 @@ def do_balance(cfg: Cfg, timeout: int) -> Result:
 
 def do_send(cfg: Cfg, to: str, amount: str, ref: str, timeout: int) -> Result:
     before = sent_lines(cfg)
-    args = ["send", "--to", to.lower(), "--amount", amount, "--fee", cfg.fee, "--invoice", ref]
+    args = ["send", "--to", norm_addr(to), "--amount", amount, "--fee", cfg.fee, "--invoice", ref]
     try:
         cp = run_latens(cfg, args, timeout)
     except CliTimeout:
@@ -360,7 +367,7 @@ def parse_invoice(s: str) -> Optional[dict]:
     addr, _, query = s[len(REQUEST_PREFIX):].partition("?")
     if not ADDR_RE.match(addr):
         return None
-    out = {"to": addr.lower(), "amount": None, "id": None}
+    out = {"to": norm_addr(addr), "amount": None, "id": None}
     for kv in filter(None, query.split("&")):
         k, sep, v = kv.partition("=")
         if not sep or k not in ("amount", "id") or out[k] is not None:
@@ -397,11 +404,12 @@ def issued_invoices(cfg: Cfg) -> Dict[str, dict]:
 def own_address(cfg: Cfg) -> Optional[str]:
     stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
     try:
-        cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key)], input=stdin_data, capture_output=True,
-                            text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
+        # v0.10: the long (quantum-safe, typo-checked) address, the same one `latens invoice` writes.
+        cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key), "--long"], input=stdin_data,
+                            capture_output=True, text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
     except subprocess.TimeoutExpired:
         return None
-    addr = cp.stdout.strip().lower()
+    addr = norm_addr(cp.stdout.strip())
     return addr if cp.returncode == 0 and ADDR_RE.match(addr) else None
 
 
@@ -581,8 +589,8 @@ def main() -> int:
     if a.command == "address":
         stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
         try:
-            cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key)], input=stdin_data, capture_output=True,
-                                text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
+            cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key), "--long"], input=stdin_data,
+                                capture_output=True, text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
         except subprocess.TimeoutExpired:
             return finish(Result("timeout_unknown", "address lookup timed out"), 3)
         addr = cp.stdout.strip()
@@ -645,7 +653,7 @@ def main() -> int:
         clash = [n for n, mine, theirs in (("--to", a.to, inv["to"]), ("--amount", a.amount, inv["amount"]),
                                             ("--ref", a.ref, inv["id"]))
                  if mine is not None and theirs is not None and
-                 (mine.lower() != theirs if n == "--to" else
+                 (norm_addr(mine) != theirs if n == "--to" else
                   (finite_decimal(mine) != finite_decimal(theirs) if n == "--amount" else mine != theirs))]
         if clash:
             return finish(Result("bad_input", f"{', '.join(clash)} disagree(s) with the invoice"), 4)
@@ -671,7 +679,7 @@ def main() -> int:
     amount = finite_decimal(a.amount) if a.amount and a.amount.isascii() and AMOUNT_RE.match(a.amount) else None
     fee = finite_decimal(a.fee) if re.match(r"^\d{1,6}(\.\d{1,9})?$", a.fee or "") else None
     if not a.to or not ADDR_RE.match(a.to):
-        problems.append("--to must be a 128-character hex address")
+        problems.append("--to must be a Latens address (128 hex characters, or a long address starting with ltnsq)")
     if amount is None or amount <= 0:
         problems.append("--amount must be a positive number like 0.25")
     elif amount > limits["max_amount"]:

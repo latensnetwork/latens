@@ -1,4 +1,4 @@
-use crate::wallet::{encrypt_memo, Address, PaymentId, MEMO_LEN, NO_PAYMENT_ID};
+use crate::wallet::{encrypt_memo, Address, MemoFormat, PaymentId, MEMO_LEN_V1, NO_PAYMENT_ID};
 use crate::zk::{
     self, fr_from_bytes, fr_from_uniform, fr_to_bytes, hash2, leaf_hash, owner_of, random_fr, Fr,
     InputWitness, Note, OutputWitness, ProofSystem, N_IN, N_OUT, TREE_DEPTH,
@@ -432,6 +432,9 @@ pub struct ChainState {
     anchors: HashSet<Hash>,
     anchor_order: VecDeque<Hash>,
     verifier: Arc<dyn ProofVerifier + Send + Sync>,
+    /// Memo length every tx must have: set by `Blockchain` for the block being applied, and
+    /// for the NEXT block otherwise (mempool checks). See `Blockchain::memo_format_at`.
+    pub(crate) memo_len: usize,
 }
 
 impl ChainState {
@@ -446,6 +449,7 @@ impl ChainState {
             anchors: HashSet::new(),
             anchor_order: VecDeque::new(),
             verifier,
+            memo_len: MEMO_LEN_V1,
         };
         s.seal();
         s
@@ -478,7 +482,7 @@ impl ChainState {
 
     /// Everything except the pairing check (fast, safe to run under a lock).
     pub fn validate_tx_cheap(&self, tx: &ZKTransaction) -> Result<(), TxError> {
-        if tx.memos.iter().any(|m| m.len() != MEMO_LEN) {
+        if tx.memos.iter().any(|m| m.len() != self.memo_len) {
             return Err(TxError::BadMemoLength);
         }
         let canonical = fr_from_bytes(&tx.anchor).is_some()
@@ -568,6 +572,8 @@ pub enum SpendError {
     NotInTree,
     ValueMismatch,
     ProveFailed,
+    /// A recipient's ML-KEM key is not valid (addresses are checked when read: a bug).
+    BadRecipientKey,
 }
 
 /// Spend 1..=2 real notes `(note, nk, leaf_index)` into exactly 2 outputs `(value, recipient)`.
@@ -580,6 +586,7 @@ pub fn build_transfer<R: RngCore + CryptoRng>(
     outs: [(u64, &Address); N_OUT],
     fee: u64,
     payment_id: &PaymentId,
+    memo_format: MemoFormat,
     rng: &mut R,
 ) -> Result<(ZKTransaction, [Note; N_OUT]), SpendError> {
     if spends.is_empty() {
@@ -630,8 +637,8 @@ pub fn build_transfer<R: RngCore + CryptoRng>(
     ];
     let memos = [
         // The payment ID rides on output 0 (the payment); the change output carries none.
-        encrypt_memo(rng, outs[0].1, outs[0].0, &blinds[0], payment_id),
-        encrypt_memo(rng, outs[1].1, outs[1].0, &blinds[1], &NO_PAYMENT_ID),
+        encrypt_memo(rng, outs[0].1, outs[0].0, &blinds[0], payment_id, memo_format).ok_or(SpendError::BadRecipientKey)?,
+        encrypt_memo(rng, outs[1].1, outs[1].0, &blinds[1], &NO_PAYMENT_ID, memo_format).ok_or(SpendError::BadRecipientKey)?,
     ];
     let memo_c = memo_commitment(&memos);
 
@@ -935,9 +942,9 @@ pub fn parse_ltns(s: &str) -> Option<u64> {
 // There is no fork choice / finality gadget: see launch blockers.
 // ============================================================
 /// Halo2 proofs are several KiB, so blocks hold fewer txs than a Groth16 chain would:
-/// 400 * ~3.8 KiB (measured proof ~3.2 KB + memos + fields) = ~1.5 MiB, and a block-download
-/// response (BLOCKS_PER_RESPONSE = 2)
-/// stays under net::MAX_FRAME.
+/// 400 * ~3.8 KiB (measured proof ~3.2 KB + memos + fields) = ~1.5 MiB with classic memos,
+/// 400 * ~6.0 KiB = ~2.4 MiB (worst case ~2.7 MiB) with hybrid memos (v0.10). One block per
+/// download response (net::BLOCKS_PER_RESPONSE) stays under net::MAX_FRAME either way.
 pub const MAX_TXS_PER_BLOCK: usize = 400;
 pub const MAX_FUTURE_DRIFT_SECS: u64 = 15;
 pub const MAX_GENESIS_ALLOCATIONS: usize = 10_000;
@@ -1316,6 +1323,31 @@ struct Effects {
     claims: Claims,
 }
 
+/// v0.10 post-quantum memos: the chain id of mainnet and the height from which its memos must
+/// be hybrid (X25519 + ML-KEM-768). u64::MAX = not scheduled yet. Changing it is a consensus
+/// change: every validator must run the same value before that height.
+pub const MAINNET_CHAIN_ID: &str = "latens-mainnet-beta-1";
+pub const MAINNET_HYBRID_MEMO_HEIGHT: u64 = u64::MAX;
+/// The public v0.10 test network ("Cross the Switch"): hybrid memos from block 20,000, about a
+/// week after launch at 30-second blocks, so testers use it before AND after the switch.
+pub const TESTNET_CHAIN_ID: &str = "latens-testnet-pq-1";
+pub const TESTNET_HYBRID_MEMO_HEIGHT: u64 = 20_000;
+
+/// Set when this process's chain requires hybrid memos for its next block: the network layer
+/// then pads every tx-sized frame (txs and cover traffic) to the larger size, so the two still
+/// look alike. Before that, frames stay exactly as in v0.9 (older peers accept them).
+pub static HYBRID_MEMOS_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The activation height a chain starts with: mainnet's constant, the public testnet's constant,
+/// never for any other chain (local test chains choose theirs with `set_hybrid_memo_height`).
+pub fn default_hybrid_memo_height(chain_id: &str) -> u64 {
+    match chain_id {
+        MAINNET_CHAIN_ID => MAINNET_HYBRID_MEMO_HEIGHT,
+        TESTNET_CHAIN_ID => TESTNET_HYBRID_MEMO_HEIGHT,
+        _ => u64::MAX,
+    }
+}
+
 pub struct Blockchain {
     pub state: ChainState,
     pub blocks: Vec<Block>,
@@ -1334,9 +1366,51 @@ pub struct Blockchain {
     penalties: Penalties,
     /// Early free-claim state (consensus state, rewound on reorg).
     claims: Claims,
+    /// First block height whose memos must be hybrid (v0.10). u64::MAX = never.
+    hybrid_memo_height: u64,
 }
 
 impl Blockchain {
+    // ---------------- memo format (v0.10) ----------------
+
+    /// The memo layout a block at `height` must use.
+    pub fn memo_format_at(&self, height: u64) -> MemoFormat {
+        if height >= self.hybrid_memo_height {
+            MemoFormat::Hybrid
+        } else {
+            MemoFormat::Classic
+        }
+    }
+
+    /// The memo layout for a transaction sent now (it goes into the next block).
+    pub fn next_memo_format(&self) -> MemoFormat {
+        self.memo_format_at(self.tip_height() + 1)
+    }
+
+    pub fn hybrid_memo_height(&self) -> u64 {
+        self.hybrid_memo_height
+    }
+
+    /// Test chains only: choose the activation height. Refused on mainnet, whose height is the
+    /// constant MAINNET_HYBRID_MEMO_HEIGHT that every node must agree on.
+    pub fn set_hybrid_memo_height(&mut self, height: u64) -> Result<(), &'static str> {
+        if self.spec.chain_id == MAINNET_CHAIN_ID {
+            return Err("mainnet's activation height is fixed in the code");
+        }
+        self.hybrid_memo_height = height;
+        self.refresh_memo_len();
+        Ok(())
+    }
+
+    /// Mempool checks use the rule of the NEXT block.
+    fn refresh_memo_len(&mut self) {
+        let next = self.next_memo_format();
+        self.state.memo_len = next.memo_len();
+        if next == MemoFormat::Hybrid {
+            HYBRID_MEMOS_NEXT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub fn new(
         verifier: Arc<dyn ProofVerifier + Send + Sync>,
         spec: GenesisSpec,
@@ -1391,7 +1465,8 @@ impl Blockchain {
             evidence: Vec::new(),
             claims: Vec::new(),
         };
-        Ok(Self {
+        let hybrid_memo_height = default_hybrid_memo_height(&spec.chain_id);
+        let mut chain = Self {
             blocks: vec![genesis],
             genesis_notes,
             snapshots: VecDeque::from([Snapshot {
@@ -1409,7 +1484,10 @@ impl Blockchain {
             checkpoints: BTreeMap::new(),
             penalties: Penalties::default(),
             claims: Claims::default(),
-        })
+            hybrid_memo_height,
+        };
+        chain.refresh_memo_len();
+        Ok(chain)
     }
 
     // ---------------- fork protection ----------------
@@ -1599,6 +1677,7 @@ impl Blockchain {
                 if let Err(err) = self.apply_block(b, now) {
                     self.blocks.truncate(tip_h as usize + 1);
                     (self.state, self.total_released, self.total_burned, self.snapshots, self.penalties, self.claims) = backup;
+                    self.refresh_memo_len();
                     return Err(ReorgError::InvalidBlock { height: b.header.block_number, err });
                 }
             }
@@ -1740,14 +1819,13 @@ impl Blockchain {
         Ok(p)
     }
 
+    /// True if `h` carries a valid signature (for this chain) from any validator in the set.
+    /// The scheduled proposer is tried first, so the honest case costs one check.
     /// A small, lock-free copy of "is this header signed by one of our validators?", for
     /// checking blocks as they arrive from a peer before keeping their bodies.
     pub fn validator_sig_check(&self) -> ValidatorSigCheck {
         ValidatorSigCheck { gid: self.spec.id(), keys: self.spec.validators.iter().map(|v| v.key).collect() }
     }
-
-    /// True if `h` carries a valid signature (for this chain) from any validator in the set.
-    /// The scheduled proposer is tried first, so the honest case costs one check.
 
     fn signed_by_a_validator(&self, h: &BlockHeader, gid: &Hash) -> bool {
         let Ok(sig) = Signature::from_slice(&h.validator_signature) else {
@@ -1804,6 +1882,7 @@ impl Blockchain {
         timestamp: u64,
         proposer: usize,
     ) -> Result<Effects, BlockError> {
+        staged.memo_len = self.memo_format_at(height).memo_len();
         let fees = staged.apply_block_txs(txs).map_err(BlockError::Tx)?;
         let (reward, burned) = Tokenomics::split_fee(fees);
         let parent_ts = self.tip().header.timestamp;
@@ -1931,6 +2010,7 @@ impl Blockchain {
         self.penalties = penalties;
         self.claims = fx.claims;
         self.blocks.push(block.clone());
+        self.refresh_memo_len();
         self.take_snapshot_if_due();
         debug_assert!(self.supply().is_consistent());
         Ok(())

@@ -67,8 +67,9 @@ pub const MAX_RELAY_HOPS: u8 = 6;
 pub const RELAY_TTL_SECS: u64 = 24 * 3600;
 pub const RELAY_MAX_ENTRIES: usize = 512;
 pub const RELAY_MAX_BYTES: usize = 4 << 20;
-/// A Halo2 tx is ~3.8 KiB; anything bigger than this is not a legitimate tx.
-pub const RELAY_MAX_TX_BYTES: usize = 6 * 1024;
+/// A Halo2 tx is ~3.8 KiB (~6.6 KiB at most with v0.10 hybrid memos); anything bigger than
+/// this is not a legitimate tx.
+pub const RELAY_MAX_TX_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RelayEntry {
@@ -224,8 +225,8 @@ impl RelayStore {
 pub const BLE_CHUNK: usize = 182;
 const BLE_HDR: usize = 6;
 pub const BLE_PAYLOAD: usize = BLE_CHUNK - BLE_HDR;
-/// Only tx-sized frames go over BLE.
-pub const MAX_BLE_FRAME: usize = 4 + 6 * 1024;
+/// Only tx-sized frames go over BLE (8 KiB once hybrid memos are active, v0.10).
+pub const MAX_BLE_FRAME: usize = 4 + 8 * 1024;
 const MAX_BLE_CHUNKS: usize = (MAX_BLE_FRAME + BLE_PAYLOAD - 1) / BLE_PAYLOAD;
 const MAX_PARTIAL: usize = 32;
 const PARTIAL_TIMEOUT_SECS: u64 = 30;
