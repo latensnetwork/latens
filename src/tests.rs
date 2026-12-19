@@ -634,11 +634,21 @@ fn connectivity_detects_offline_and_recovers() {
 #[test]
 fn ble_chunks_round_trip_through_padded_frames() {
     let tx = relay_tx(77);
-    let frame = encode_frame(&Msg::Relay { tx: tx.clone(), hops: 2 }).unwrap();
-    assert_eq!(frame.len(), 4 + crate::net::TX_FRAME_BYTES, "tx frames use the same fixed size as Tor");
+    // Another test may switch the padding to the hybrid size (once) while this runs: retry.
+    let (mut frame, mut cover) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        frame = encode_frame(&Msg::Relay { tx: tx.clone(), hops: 2 }).unwrap();
+        cover = encode_frame(&Msg::Cover(vec![0u8; 400])).unwrap();
+        if frame.len() == cover.len() {
+            break;
+        }
+    }
+    assert!(
+        frame.len() == 4 + crate::net::TX_FRAME_BYTES || frame.len() == 4 + crate::net::TX_FRAME_BYTES_HYBRID,
+        "tx frames use the same fixed size as Tor"
+    );
     let chunks = chunk_frame(&frame, 0xdead_beef).unwrap();
     assert_eq!(chunks.len(), (frame.len() + BLE_PAYLOAD - 1) / BLE_PAYLOAD);
-    let cover = encode_frame(&Msg::Cover(vec![0u8; 400])).unwrap();
     assert_eq!(chunk_frame(&cover, 1).unwrap().len(), chunks.len(), "cover looks the same on the air");
 
     let mut r = Reassembler::new();
@@ -1864,7 +1874,7 @@ fn payment_id_and_request_parsing() {
     }
     let to = Keys::from_seed("shop").address();
     let req = format_request(&to, Some(5 * LTNS + LTNS / 2), Some(&id));
-    assert_eq!(req, format!("latens:{}?amount=5.5&id=trade-5", to.to_hex()));
+    assert_eq!(req, format!("latens:{}?amount=5.5&id=trade-5", to.to_text()));
     let r = parse_request(&req).unwrap();
     assert_eq!((r.to, r.amount, r.id), (to, Some(5 * LTNS + LTNS / 2), Some(id)));
     let bare = parse_request(&format!("latens:{}", to.to_hex())).unwrap();
@@ -1887,12 +1897,18 @@ fn viewing_key_text_round_trip_and_rejects_junk() {
     use crate::wallet::ViewKey;
     let k = Keys::from_seed("auditor-target");
     let text = k.view_key().to_text();
-    assert!(text.starts_with("latens-view1:"));
+    assert!(text.starts_with("latens-view2:"), "v0.10 keys carry the ML-KEM seed");
     let back = ViewKey::from_text(&text).unwrap();
     assert_eq!(back.to_text(), text);
     assert!(ViewKey::from_text("latens-view1:00").is_none());
+    assert!(ViewKey::from_text("latens-view2:00").is_none());
     assert!(ViewKey::from_text("nope").is_none());
-    assert!(ViewKey::from_text(&text.replace("latens-view1:", "latens-view9:")).is_none());
+    assert!(ViewKey::from_text(&text.replace("latens-view2:", "latens-view9:")).is_none());
+    // Old v0.9 keys (no ML-KEM seed) still load, and write back the same text.
+    let hexpart = text.strip_prefix("latens-view2:").unwrap();
+    let old = format!("latens-view1:{}", &hexpart[..128]);
+    assert_eq!(ViewKey::from_text(&old).unwrap().to_text(), old);
+    assert!(ViewKey::from_text(&format!("latens-view2:{}", &hexpart[..128])).is_none(), "v2 needs the seed");
 }
 
 #[test]
@@ -2325,3 +2341,245 @@ fn a_nearly_full_note_tree_never_stops_block_production() {
         c.apply_block(&b, t).unwrap();
     }
 }
+
+// ---------------- v0.10: post-quantum (hybrid X25519 + ML-KEM-768) memos ----------------
+
+#[test]
+fn base58_and_fingerprint_basics() {
+    use crate::wallet::{base58_decode, base58_encode};
+    assert_eq!(base58_encode(b""), "");
+    assert_eq!(base58_encode(&[0]), "1");
+    assert_eq!(base58_encode(&[0, 0, 1]), "112");
+    assert_eq!(base58_encode(b"hello world"), "StV1DL6CwTryKyV");
+    assert_eq!(base58_encode(b"Hello World!"), "2NEpo7TZRRrLZSi2U");
+    for data in [&b""[..], &[0, 0, 0, 7][..], &[255; 40][..], b"latens"] {
+        assert_eq!(base58_decode(&base58_encode(data)).unwrap(), data);
+    }
+    assert!(base58_decode("0OIl").is_none(), "letters outside the alphabet are refused");
+    let a = Keys::from_seed("fp").address();
+    let fp = a.fingerprint();
+    assert_eq!(fp.len(), 19);
+    assert_eq!(fp.matches('-').count(), 3);
+    assert_eq!(fp, Keys::from_seed("fp").address().fingerprint(), "stable");
+    assert_ne!(fp, a.short().fingerprint(), "long and short forms have different fingerprints");
+}
+
+#[test]
+fn long_address_round_trip_and_checks() {
+    use crate::wallet::{KEM_PK_LEN, LONG_ADDRESS_PREFIX};
+    let k = Keys::from_seed("long address");
+    let a = k.address();
+    assert!(a.kem_pk.is_some());
+    let text = a.to_text();
+    assert!(text.starts_with(LONG_ADDRESS_PREFIX));
+    assert!((1650..1760).contains(&text.len()), "about 1,700 characters, got {}", text.len());
+    assert_eq!(Address::parse(&text), Some(a));
+    assert_eq!(Address::parse(&format!("  {text}\n")), Some(a), "spaces around are fine");
+    // Short form still works and is the same wallet.
+    let short = Address::parse(&a.to_hex()).unwrap();
+    assert!(short.kem_pk.is_none() && short.same_wallet(&a) && short == a.short());
+    // Any changed character fails the checksum (or the alphabet).
+    for i in [LONG_ADDRESS_PREFIX.len(), text.len() / 2, text.len() - 1] {
+        let mut b = text.clone().into_bytes();
+        b[i] = if b[i] == b'2' { b'3' } else { b'2' };
+        assert!(Address::parse(std::str::from_utf8(&b).unwrap()).is_none(), "typo at {i} accepted");
+    }
+    assert!(Address::parse(&text[..text.len() - 5]).is_none(), "cut short");
+    assert!(Address::parse("ltnsq").is_none());
+    // A payload with a correct checksum but a bad ML-KEM key is refused too.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&fr_to_bytes(&a.owner));
+    payload.extend_from_slice(&a.enc_pk);
+    payload.extend_from_slice(&[0xffu8; KEM_PK_LEN]);
+    let d = blake3::derive_key("latens long address checksum v1", &payload);
+    payload.extend_from_slice(&d[..4]);
+    let forged = format!("{LONG_ADDRESS_PREFIX}{}", crate::wallet::base58_encode(&payload));
+    assert!(Address::parse(&forged).is_none(), "invalid ML-KEM key refused");
+}
+
+#[test]
+fn kem_key_comes_from_the_spending_key_and_survives_files_and_phrases() {
+    let k = Keys::from_seed("kem file");
+    let again = Keys::from_bytes(&k.to_bytes()).unwrap();
+    assert_eq!(again.address(), k.address(), "wallet file (unchanged format) restores the ML-KEM key");
+    let p1 = crate::phrase::keys_from_entropy(&[3u8; 32]);
+    let p2 = crate::phrase::keys_from_entropy(&[3u8; 32]);
+    assert_eq!(p1.address().to_text(), p2.address().to_text(), "the 24 words restore the long address");
+    assert_ne!(Keys::from_seed("a").address().kem_pk, Keys::from_seed("b").address().kem_pk);
+}
+
+#[test]
+fn memos_of_both_formats_open_only_for_their_owner() {
+    use crate::wallet::{decrypt_memo_for_test, encrypt_memo, MemoFormat, MEMO_LEN_V1, MEMO_LEN_V2};
+    let mut rng = crate::net::os_rng();
+    let bob = Keys::from_seed("memo bob");
+    let eve = Keys::from_seed("memo eve");
+    let blind = Fr::from(77u64);
+    let id = crate::wallet::parse_payment_id("inv-9").unwrap();
+    for format in [MemoFormat::Classic, MemoFormat::Hybrid] {
+        for to in [bob.address(), bob.address().short()] {
+            let m = encrypt_memo(&mut rng, &to, 1234, &blind, &id, format).unwrap();
+            assert_eq!(m.len(), if format == MemoFormat::Hybrid { MEMO_LEN_V2 } else { MEMO_LEN_V1 });
+            let got = decrypt_memo_for_test(&bob, &m).expect("owner opens it");
+            assert_eq!(got.0, 1234);
+            assert!(got.1 == blind && got.2 == id);
+            assert!(decrypt_memo_for_test(&eve, &m).is_none(), "someone else can't");
+            let mut bad = m.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 1;
+            assert!(decrypt_memo_for_test(&bob, &bad).is_none(), "tampering is caught");
+        }
+    }
+    // A hybrid memo to the LONG address needs the ML-KEM key: an old v1 viewing key can't open it.
+    let m = encrypt_memo(&mut rng, &bob.address(), 5, &blind, &id, MemoFormat::Hybrid).unwrap();
+    let v1_text = {
+        let t = bob.view_key().to_text();
+        format!("latens-view1:{}", &t.strip_prefix("latens-view2:").unwrap()[..128])
+    };
+    let v1 = crate::wallet::ViewKey::from_text(&v1_text).unwrap();
+    assert!(v1.open_memo_for_test(&m).is_none());
+    assert!(bob.view_key().open_memo_for_test(&m).is_some());
+}
+
+/// A chain that switches to hybrid memos at block 3: classic txs before, hybrid after; old
+/// short addresses, long addresses and viewing keys all keep working.
+#[test]
+fn hybrid_memos_activate_at_the_chosen_height() {
+    use crate::wallet::{MemoFormat, MEMO_LEN_V1, MEMO_LEN_V2};
+    let ps = real_ps();
+    let w = world();
+    let mut c = Blockchain::new(ps.clone(), w.spec.clone()).unwrap();
+    assert_eq!(c.hybrid_memo_height(), u64::MAX, "test chains start without it");
+    c.set_hybrid_memo_height(3).unwrap();
+    let mut rng = crate::net::os_rng();
+    let carol = Keys::from_seed("pq carol");
+    let mut alice = Wallet::new(w.alice.clone());
+
+    // Block 1: classic.
+    alice.sync(&c);
+    assert_eq!(alice.memo_format(), MemoFormat::Classic);
+    let tx1 = alice.send(&ps, &c.state.tree, &carol.address(), 10 * LTNS, LTNS / 1000, &mut rng).unwrap();
+    assert!(tx1.memos.iter().all(|m| m.len() == MEMO_LEN_V1));
+    step(&w, &mut c, vec![tx1], G0 + SLOT);
+
+    // Block 2: a classic tx built now would be fine; keep one aside to try after the switch.
+    alice.sync(&c);
+    let late_classic = alice.send(&ps, &c.state.tree, &carol.address(), LTNS, LTNS / 1000, &mut rng).unwrap();
+    step(&w, &mut c, vec![], G0 + SLOT * 2);
+
+    // Block 3 needs hybrid memos: the mempool rule already says so, and the old tx is refused.
+    assert_eq!(c.next_memo_format(), MemoFormat::Hybrid);
+    assert!(matches!(c.state.validate_tx_cheap(&late_classic), Err(TxError::BadMemoLength)));
+    alice.sync(&c);
+    assert_eq!(alice.memo_format(), MemoFormat::Hybrid);
+    let to_long = alice.send(&ps, &c.state.tree, &carol.address(), 20 * LTNS, LTNS / 1000, &mut rng).unwrap();
+    assert!(to_long.memos.iter().all(|m| m.len() == MEMO_LEN_V2));
+    // A block that sneaks in a classic tx at height 3 is invalid for every node.
+    {
+        let mut other = Blockchain::new(ps.clone(), w.spec.clone()).unwrap();
+        other.set_hybrid_memo_height(3).unwrap();
+        for b in &c.blocks[1..] {
+            other.apply_block(b, b.header.timestamp).unwrap();
+        }
+        let mut cheat = Blockchain::new(ps.clone(), w.spec.clone()).unwrap(); // no activation
+        for b in &c.blocks[1..] {
+            cheat.apply_block(b, b.header.timestamp).unwrap();
+        }
+        let ts = G0 + SLOT * 3;
+        let bad = cheat.build_block(&w.signers[cheat.proposer_index_at(ts)], vec![late_classic.clone()], ts).unwrap();
+        assert_eq!(bad.transactions.len(), 1);
+        assert!(other.apply_block(&bad, ts).is_err(), "classic memos after the height are refused");
+    }
+    step(&w, &mut c, vec![to_long], G0 + SLOT * 3);
+
+    // Block 4: pay carol's OLD short address (hybrid length, X25519 only).
+    alice.sync(&c);
+    let to_short = alice.send(&ps, &c.state.tree, &carol.address().short(), 30 * LTNS, LTNS / 1000, &mut rng).unwrap();
+    assert!(to_short.memos.iter().all(|m| m.len() == MEMO_LEN_V2), "same length whatever the address");
+    step(&w, &mut c, vec![to_short], G0 + SLOT * 4);
+
+    let mut cw = Wallet::new(carol.clone());
+    cw.sync(&c);
+    assert_eq!(cw.balance(), 60 * LTNS as u128, "classic + hybrid(long) + hybrid(short) all arrive");
+    // Her new viewing key sees all three; an old v1 key misses only the long-address one.
+    let vk2 = crate::wallet::ViewKey::from_text(&carol.view_key().to_text()).unwrap();
+    assert_eq!(vk2.received(&c.blocks[1..]).len(), 3);
+    let t = carol.view_key().to_text();
+    let vk1 = crate::wallet::ViewKey::from_text(&format!("latens-view1:{}", &t.strip_prefix("latens-view2:").unwrap()[..128])).unwrap();
+    assert_eq!(vk1.received(&c.blocks[1..]).len(), 2);
+    // Carol spends a hybrid-era note; alice's change notes keep working too.
+    let back = cw.send(&ps, &c.state.tree, &w.alice.address(), 5 * LTNS, LTNS / 1000, &mut rng).unwrap();
+    step(&w, &mut c, vec![back], G0 + SLOT * 5);
+    alice.sync(&c);
+    assert!(alice.balance() > 0);
+    assert!(c.supply().is_consistent());
+    // A hybrid tx still fits one padded tx frame.
+    let frame = encode_frame(&Msg::Tx(c.blocks[5].transactions[0].clone())).unwrap();
+    assert!(frame.len() <= 4 + 8 * 1024, "hybrid tx frame {} bytes", frame.len());
+}
+
+#[test]
+fn mainnet_activation_height_cannot_be_overridden() {
+    let mut w = world();
+    w.spec.chain_id = MAINNET_CHAIN_ID.into();
+    let mut c = mock_chain(&w);
+    assert_eq!(c.hybrid_memo_height(), MAINNET_HYBRID_MEMO_HEIGHT);
+    assert!(c.set_hybrid_memo_height(1).is_err());
+    assert_eq!(default_hybrid_memo_height("anything-else"), u64::MAX);
+    assert_eq!(default_hybrid_memo_height(TESTNET_CHAIN_ID), TESTNET_HYBRID_MEMO_HEIGHT);
+}
+
+// ======================= security review (Dec 2026) regression tests, test-only =======================
+
+fn rt2_tx(chain: &Blockchain, seed: u64, memo_len: usize) -> ZKTransaction {
+    let mut t = fake_tx(chain, seed, LTNS / 1000);
+    t.memos = [vec![0u8; memo_len], vec![0u8; memo_len]];
+    t
+}
+
+
+/// RT2 (SOUND check): reorgs across the hybrid activation height use each block's own memo
+/// rule; a failed reorg restores the mempool memo rule; a successful one sets it for the tip.
+#[test]
+fn rt2_sound_reorg_across_hybrid_activation_height() {
+    use crate::wallet::{MEMO_LEN_V1, MEMO_LEN_V2};
+    let w = world();
+    let (mut a, mut b, _) = forked_pair(&w, 2);
+    a.set_hybrid_memo_height(4).unwrap();
+    b.set_hybrid_memo_height(4).unwrap();
+    let base = a.tip().header.timestamp;
+    // A: block 3 (classic tx). Its next block (4) needs hybrid.
+    let t1 = rt2_tx(&a, 1, MEMO_LEN_V1);
+    step(&w, &mut a, vec![t1], base + SLOT);
+    assert_eq!(a.state.memo_len, MEMO_LEN_V2);
+    // B: blocks 3 (classic), 4, 5 (hybrid) in later slots.
+    let mut ts = base + 2 * SLOT;
+    let mut branch = vec![];
+    for (i, len) in [MEMO_LEN_V1, MEMO_LEN_V2, MEMO_LEN_V2].into_iter().enumerate() {
+        let t = rt2_tx(&b, 10 + i as u64, len);
+        let blk = step(&w, &mut b, vec![t], ts);
+        assert_eq!(blk.transactions.len(), 1);
+        branch.push(blk);
+        ts += SLOT;
+    }
+    // A bad branch: same as B but block 4 carries a CLASSIC tx (built by a node without activation).
+    let mut cheat = mock_chain(&w);
+    for blk in &b.blocks[1..=3] {
+        cheat.apply_block(blk, blk.header.timestamp).unwrap();
+    }
+    let t50 = rt2_tx(&cheat, 50, MEMO_LEN_V1);
+    let bad4 = step(&w, &mut cheat, vec![t50], branch[1].header.timestamp);
+    assert_eq!(bad4.transactions.len(), 1);
+    let bad5 = step(&w, &mut cheat, vec![], branch[2].header.timestamp);
+    let before = (a.tip_hash(), a.state.state_root(), a.state.memo_len);
+    let r = a.reorg(2, &[branch[0].clone(), bad4, bad5], far_future());
+    assert!(matches!(r, Err(ReorgError::InvalidBlock { height: 4, err: BlockError::Tx(TxError::BadMemoLength) })), "{r:?}");
+    assert_eq!((a.tip_hash(), a.state.state_root(), a.state.memo_len), before, "failed reorg leaves A untouched");
+    // The good branch is adopted and A ends exactly where B is.
+    a.reorg(2, &branch, far_future()).unwrap();
+    assert_eq!(a.tip_hash(), b.tip_hash());
+    assert_eq!(a.state.state_root(), b.state.state_root());
+    assert_eq!(a.state.memo_len, MEMO_LEN_V2);
+    assert!(a.supply().is_consistent());
+}
+

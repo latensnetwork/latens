@@ -16,6 +16,17 @@
 //!
 //! Wallets scan blocks LOCALLY. Never ask a node "what's my balance / Merkle path":
 //! that would tell the node which notes are yours.
+//!
+//! Post-quantum memos (v0.10). X25519 alone can be broken by a future quantum computer, and
+//! the chain is public forever, so an attacker could record memos today and read amounts
+//! later ("harvest now, decrypt later"). From the chain's activation height
+//! (`Blockchain::memo_format_at`) every memo is the longer `MemoFormat::Hybrid` (1192 bytes):
+//! the key comes from BOTH an X25519 exchange and an ML-KEM-768 encapsulation (FIPS 203), so
+//! reading it needs both broken. Every wallet has an ML-KEM key derived from its spending key
+//! `nk` (never from the X25519 secret, which a quantum computer could recover from the
+//! address). Addresses with that key ("long" addresses) get hybrid memos; old 128-hex
+//! addresses stay payable with the X25519 part only, their ML-KEM slot filled with random
+//! bytes so all memos still look alike.
 
 use crate::chain::{build_transfer, Block, Blockchain, Hash, MerkleTree, SpendError, ZKTransaction};
 use crate::zk::{fr_from_bytes, fr_from_uniform, fr_to_bytes, owner_of, random_fr, Fr, Note, ProofSystem, N_IN, N_OUT};
@@ -24,8 +35,10 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Key, Nonce,
 };
+use ml_kem::{Decapsulate, Encapsulate, FromSeed, Kem, KeyExport, MlKem768, TryKeyInit};
 use std::collections::HashSet;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 /// Payment ID (invoice reference): 16 bytes inside the ENCRYPTED memo. All zeros = none.
 /// Only the sender and the recipient (or the recipient's viewing key) can read it; the chain
@@ -35,7 +48,34 @@ pub type PaymentId = [u8; PAYMENT_ID_LEN];
 pub const NO_PAYMENT_ID: PaymentId = [0u8; PAYMENT_ID_LEN];
 
 pub const MEMO_PLAINTEXT_LEN: usize = 8 + 32 + PAYMENT_ID_LEN; // value (u64 LE) + blind + payment id
-pub const MEMO_LEN: usize = 32 + MEMO_PLAINTEXT_LEN + 16; // ephemeral pk + ciphertext + tag
+/// Classic memo (before the activation height): ephemeral X25519 pk + ciphertext + tag = 120 bytes.
+pub const MEMO_LEN: usize = 32 + MEMO_PLAINTEXT_LEN + 16;
+pub const MEMO_LEN_V1: usize = MEMO_LEN;
+/// ML-KEM-768 sizes (FIPS 203).
+pub const KEM_PK_LEN: usize = 1184;
+pub const KEM_CT_LEN: usize = 1088;
+pub const KEM_SEED_LEN: usize = 64;
+/// Hybrid memo (from the activation height): ephemeral X25519 pk + ML-KEM ciphertext +
+/// ciphertext + tag = 1192 bytes.
+pub const MEMO_LEN_V2: usize = 32 + KEM_CT_LEN + MEMO_PLAINTEXT_LEN + 16;
+
+/// Which memo layout a transaction must use. The chain decides by block height; every memo in
+/// a block has the same length, so a memo never shows what kind of address was paid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoFormat {
+    #[default]
+    Classic,
+    Hybrid,
+}
+
+impl MemoFormat {
+    pub fn memo_len(self) -> usize {
+        match self {
+            MemoFormat::Classic => MEMO_LEN_V1,
+            MemoFormat::Hybrid => MEMO_LEN_V2,
+        }
+    }
+}
 
 /// Words the wallet command line uses as actions: refused as payment IDs so a flag value can
 /// never be mistaken for an action.
@@ -79,9 +119,23 @@ pub fn format_payment_id(id: &PaymentId) -> String {
 pub struct Address {
     pub owner: Fr,
     pub enc_pk: [u8; 32],
+    /// ML-KEM-768 public key (v0.10 "long" address). None for an old 128-hex address: payments
+    /// to it use X25519 only.
+    pub kem_pk: Option<[u8; KEM_PK_LEN]>,
 }
 
 impl Address {
+    /// Same wallet (same owner tag and X25519 key), whether written long or short.
+    pub fn same_wallet(&self, other: &Address) -> bool {
+        self.owner == other.owner && self.enc_pk == other.enc_pk
+    }
+
+    /// The short (pre-v0.10) form of this address: no ML-KEM key.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn short(&self) -> Address {
+        Address { kem_pk: None, ..*self }
+    }
+
     /// 128 hex chars: owner tag (32 bytes) || X25519 encryption key (32 bytes).
     pub fn to_hex(&self) -> String {
         let mut b = [0u8; 64];
@@ -96,8 +150,203 @@ impl Address {
             return None;
         }
         let owner = fr_from_bytes(b[..32].try_into().ok()?)?;
-        Some(Self { owner, enc_pk: b[32..].try_into().ok()? })
+        Some(Self { owner, enc_pk: b[32..].try_into().ok()?, kem_pk: None })
     }
+
+    /// The text people share: the long form when the address has an ML-KEM key, else the
+    /// 128-hex short form.
+    pub fn to_text(&self) -> String {
+        match &self.kem_pk {
+            Some(pk) => {
+                let mut b = Vec::with_capacity(LONG_ADDRESS_BYTES + 4);
+                b.extend_from_slice(&fr_to_bytes(&self.owner));
+                b.extend_from_slice(&self.enc_pk);
+                b.extend_from_slice(pk);
+                let check = long_address_checksum(&b);
+                b.extend_from_slice(&check);
+                format!("{LONG_ADDRESS_PREFIX}{}", base58_encode(&b))
+            }
+            None => self.to_hex(),
+        }
+    }
+
+    /// Reads either form: `ltnsq...` (long, checksummed) or 128 hex characters (short).
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let Some(body) = s.strip_prefix(LONG_ADDRESS_PREFIX) else {
+            return Self::from_hex(s);
+        };
+        let b = base58_decode(body)?;
+        if b.len() != LONG_ADDRESS_BYTES + 4 {
+            return None;
+        }
+        let (payload, check) = b.split_at(LONG_ADDRESS_BYTES);
+        if long_address_checksum(payload)[..] != check[..] {
+            return None;
+        }
+        let owner = fr_from_bytes(payload[..32].try_into().ok()?)?;
+        let enc_pk: [u8; 32] = payload[32..64].try_into().ok()?;
+        let kem_pk: [u8; KEM_PK_LEN] = payload[64..].try_into().ok()?;
+        if !kem_pk_is_valid(&kem_pk) {
+            return None;
+        }
+        Some(Self { owner, enc_pk, kem_pk: Some(kem_pk) })
+    }
+
+    /// 16 characters (shown as 4 groups of 4) that identify this exact address, so two people
+    /// can check a long address over the phone. Short addresses get one too.
+    pub fn fingerprint(&self) -> String {
+        let mut h = blake3::Hasher::new_derive_key("latens address fingerprint v1");
+        h.update(&fr_to_bytes(&self.owner));
+        h.update(&self.enc_pk);
+        if let Some(pk) = &self.kem_pk {
+            h.update(pk);
+        }
+        let d = h.finalize();
+        let s = base32_lower(&d.as_bytes()[..10]);
+        format!("{}-{}-{}-{}", &s[0..4], &s[4..8], &s[8..12], &s[12..16])
+    }
+}
+
+/// Long addresses start with this ("q" for quantum-safe), then base58 (no 0, O, I or l).
+pub const LONG_ADDRESS_PREFIX: &str = "ltnsq";
+/// owner tag + X25519 key + ML-KEM key.
+const LONG_ADDRESS_BYTES: usize = 32 + 32 + KEM_PK_LEN;
+
+fn long_address_checksum(payload: &[u8]) -> [u8; 4] {
+    let d = blake3::derive_key("latens long address checksum v1", payload);
+    [d[0], d[1], d[2], d[3]]
+}
+
+const B58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Bitcoin-alphabet base58 (leading zero bytes become '1').
+pub fn base58_encode(data: &[u8]) -> String {
+    let zeros = data.iter().take_while(|b| **b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(data.len() * 138 / 100 + 1); // little-endian base-58
+    for &byte in &data[zeros..] {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(zeros + digits.len());
+    out.extend(std::iter::repeat('1').take(zeros));
+    out.extend(digits.iter().rev().map(|d| B58[*d as usize] as char));
+    out
+}
+
+pub fn base58_decode(s: &str) -> Option<Vec<u8>> {
+    let zeros = s.bytes().take_while(|c| *c == b'1').count();
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.len() * 733 / 1000 + 1); // little-endian base-256
+    for c in s.bytes().skip(zeros) {
+        let mut carry = B58.iter().position(|x| *x == c)? as u32;
+        for b in bytes.iter_mut() {
+            carry += (*b as u32) * 58;
+            *b = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let mut out = vec![0u8; zeros];
+    out.extend(bytes.iter().rev());
+    Some(out)
+}
+
+/// RFC 4648 base32, lowercase, no padding.
+fn base32_lower(data: &[u8]) -> String {
+    const A: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in data {
+        acc = (acc << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(A[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(A[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// True if `pk` is a valid ML-KEM-768 public key (FIPS 203 input check).
+pub fn kem_pk_is_valid(pk: &[u8; KEM_PK_LEN]) -> bool {
+    <MlKem768 as Kem>::EncapsulationKey::new_from_slice(pk).is_ok()
+}
+
+/// A wallet's ML-KEM-768 secret. Only the 64-byte seed is secret material we store or share
+/// (inside a v2 viewing key); the decapsulation key is rebuilt from it.
+pub struct KemSecret {
+    seed: [u8; KEM_SEED_LEN],
+    dk: <MlKem768 as Kem>::DecapsulationKey,
+    pk: [u8; KEM_PK_LEN],
+}
+
+impl KemSecret {
+    pub fn from_seed(seed: [u8; KEM_SEED_LEN]) -> Self {
+        let (dk, ek) = MlKem768::from_seed(&seed.into());
+        let mut pk = [0u8; KEM_PK_LEN];
+        pk.copy_from_slice(&ek.to_bytes()[..]);
+        Self { seed, dk, pk }
+    }
+
+    /// The wallet's ML-KEM seed from its spending key. Deliberately NOT from the X25519 view
+    /// secret: a quantum computer could recover that from the address, and then this key too.
+    pub fn from_nk(nk: &Fr) -> Self {
+        let mut seed = [0u8; KEM_SEED_LEN];
+        blake3::Hasher::new_derive_key("latens wallet kem-seed v1")
+            .update(&fr_to_bytes(nk))
+            .finalize_xof()
+            .fill(&mut seed);
+        let s = Self::from_seed(seed);
+        seed.zeroize();
+        s
+    }
+
+    pub fn public_key(&self) -> [u8; KEM_PK_LEN] {
+        self.pk
+    }
+
+    fn decapsulate(&self, ct: &[u8]) -> Option<[u8; 32]> {
+        let ct = ml_kem::Ciphertext::<MlKem768>::try_from(ct).ok()?;
+        let ss = self.dk.decapsulate(&ct);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&ss[..]);
+        Some(out)
+    }
+}
+
+impl Clone for KemSecret {
+    fn clone(&self) -> Self {
+        Self::from_seed(self.seed)
+    }
+}
+
+impl Drop for KemSecret {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+/// (ciphertext, shared secret) for `pk`, or None if `pk` is not a valid ML-KEM-768 key.
+fn kem_encapsulate(pk: &[u8; KEM_PK_LEN]) -> Option<(Vec<u8>, [u8; 32])> {
+    let ek = <MlKem768 as Kem>::EncapsulationKey::new_from_slice(pk).ok()?;
+    let (ct, ss) = ek.encapsulate();
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&ss[..]);
+    Some((ct[..].to_vec(), s))
 }
 
 fn memo_key(shared: &[u8; 32], epk: &[u8; 32], recipient_pk: &[u8; 32]) -> [u8; 32] {
@@ -108,22 +357,72 @@ fn memo_key(shared: &[u8; 32], epk: &[u8; 32], recipient_pk: &[u8; 32]) -> [u8; 
     blake3::derive_key("latens memo v1", &material)
 }
 
+/// Hybrid memo key (v0.10). Binds both shared secrets and every public value of the exchange.
+/// With `kem` = None it is the key for an old short address (X25519 only); a different domain
+/// string keeps the two kinds of key apart.
+fn memo_key_v2(
+    x_shared: &[u8; 32],
+    kem: Option<(&[u8; 32], &[u8; KEM_PK_LEN])>,
+    epk: &[u8; 32],
+    kem_ct: &[u8],
+    recipient_pk: &[u8; 32],
+) -> [u8; 32] {
+    let domain = if kem.is_some() { "latens memo v2 hybrid" } else { "latens memo v2 x25519-only" };
+    let mut h = blake3::Hasher::new_derive_key(domain);
+    h.update(x_shared);
+    if let Some((ss, _)) = kem {
+        h.update(ss);
+    }
+    h.update(epk);
+    h.update(kem_ct);
+    h.update(recipient_pk);
+    if let Some((_, pk)) = kem {
+        h.update(pk);
+    }
+    *h.finalize().as_bytes()
+}
+
 /// The key is unique per ephemeral secret, so a fixed nonce is safe here.
 const ZERO_NONCE: [u8; 12] = [0u8; 12];
 
+/// Encrypts (value, blind, payment id) for `to` in `format`. None only if `to` carries an
+/// invalid ML-KEM key (addresses are checked when read, so this means a bug).
 pub fn encrypt_memo<R: RngCore + CryptoRng>(
     rng: &mut R,
     to: &Address,
     value: u64,
     blind: &Fr,
     payment_id: &PaymentId,
-) -> Vec<u8> {
+    format: MemoFormat,
+) -> Option<Vec<u8>> {
     let mut eb = [0u8; 32];
     rng.fill_bytes(&mut eb);
     let esk = StaticSecret::from(eb);
+    eb.zeroize();
     let epk = PublicKey::from(&esk).to_bytes();
     let shared = esk.diffie_hellman(&PublicKey::from(to.enc_pk));
-    let key = memo_key(shared.as_bytes(), &epk, &to.enc_pk);
+
+    let mut out = Vec::with_capacity(format.memo_len());
+    out.extend_from_slice(&epk);
+    let mut key = match format {
+        MemoFormat::Classic => memo_key(shared.as_bytes(), &epk, &to.enc_pk),
+        MemoFormat::Hybrid => match &to.kem_pk {
+            Some(pk) => {
+                let (kem_ct, mut ss) = kem_encapsulate(pk)?;
+                out.extend_from_slice(&kem_ct);
+                let k = memo_key_v2(shared.as_bytes(), Some((&ss, pk)), &epk, &kem_ct, &to.enc_pk);
+                ss.zeroize();
+                k
+            }
+            None => {
+                // Old short address: same length, random bytes where the ML-KEM ciphertext goes.
+                let mut filler = vec![0u8; KEM_CT_LEN];
+                rng.fill_bytes(&mut filler);
+                out.extend_from_slice(&filler);
+                memo_key_v2(shared.as_bytes(), None, &epk, &filler, &to.enc_pk)
+            }
+        },
+    };
 
     let mut pt = Vec::with_capacity(MEMO_PLAINTEXT_LEN);
     pt.extend_from_slice(&value.to_le_bytes());
@@ -133,26 +432,17 @@ pub fn encrypt_memo<R: RngCore + CryptoRng>(
     let ct = ChaCha20Poly1305::new(Key::from_slice(&key))
         .encrypt(Nonce::from_slice(&ZERO_NONCE), pt.as_ref())
         .expect("encryption cannot fail");
+    key.zeroize();
+    pt.zeroize();
 
-    let mut out = Vec::with_capacity(MEMO_LEN);
-    out.extend_from_slice(&epk);
     out.extend_from_slice(&ct);
-    debug_assert_eq!(out.len(), MEMO_LEN);
-    out
+    debug_assert_eq!(out.len(), format.memo_len());
+    Some(out)
 }
 
-pub fn decrypt_memo(view: &StaticSecret, my_pk: &[u8; 32], memo: &[u8]) -> Option<(u64, Fr, PaymentId)> {
-    if memo.len() != MEMO_LEN {
-        return None;
-    }
-    let epk: [u8; 32] = memo[..32].try_into().ok()?;
-    let shared = view.diffie_hellman(&PublicKey::from(epk));
-    if !shared.was_contributory() {
-        return None;
-    }
-    let key = memo_key(shared.as_bytes(), &epk, my_pk);
-    let pt = ChaCha20Poly1305::new(Key::from_slice(&key))
-        .decrypt(Nonce::from_slice(&ZERO_NONCE), &memo[32..])
+fn open_memo(key: &[u8; 32], body: &[u8]) -> Option<(u64, Fr, PaymentId)> {
+    let pt = ChaCha20Poly1305::new(Key::from_slice(key))
+        .decrypt(Nonce::from_slice(&ZERO_NONCE), body)
         .ok()?;
     if pt.len() != MEMO_PLAINTEXT_LEN {
         return None;
@@ -163,6 +453,44 @@ pub fn decrypt_memo(view: &StaticSecret, my_pk: &[u8; 32], memo: &[u8]) -> Optio
     Some((value, blind, payment_id))
 }
 
+/// Trial-decrypts one memo of either format. A hybrid memo is tried with the ML-KEM key (if
+/// `kem` is given) and then as a payment to the wallet's old short address.
+pub fn decrypt_memo(
+    view: &StaticSecret,
+    my_pk: &[u8; 32],
+    kem: Option<&KemSecret>,
+    memo: &[u8],
+) -> Option<(u64, Fr, PaymentId)> {
+    if memo.len() != MEMO_LEN_V1 && memo.len() != MEMO_LEN_V2 {
+        return None;
+    }
+    let epk: [u8; 32] = memo[..32].try_into().ok()?;
+    let shared = view.diffie_hellman(&PublicKey::from(epk));
+    if !shared.was_contributory() {
+        return None;
+    }
+    if memo.len() == MEMO_LEN_V1 {
+        return open_memo(&memo_key(shared.as_bytes(), &epk, my_pk), &memo[32..]);
+    }
+    let kem_ct = &memo[32..32 + KEM_CT_LEN];
+    let body = &memo[32 + KEM_CT_LEN..];
+    if let Some(k) = kem {
+        if let Some(mut ss) = k.decapsulate(kem_ct) {
+            let key = memo_key_v2(shared.as_bytes(), Some((&ss, &k.pk)), &epk, kem_ct, my_pk);
+            ss.zeroize();
+            if let Some(found) = open_memo(&key, body) {
+                return Some(found);
+            }
+        }
+    }
+    open_memo(&memo_key_v2(shared.as_bytes(), None, &epk, kem_ct, my_pk), body)
+}
+
+#[cfg(test)]
+pub fn decrypt_memo_for_test(keys: &Keys, memo: &[u8]) -> Option<(u64, Fr, PaymentId)> {
+    keys.view_key().open_memo_for_test(memo)
+}
+
 // ------------------------------------------------------------
 // Keys
 // ------------------------------------------------------------
@@ -170,13 +498,22 @@ pub fn decrypt_memo(view: &StaticSecret, my_pk: &[u8; 32], memo: &[u8]) -> Optio
 pub struct Keys {
     pub(crate) nk: Fr,
     view: StaticSecret,
+    /// ML-KEM-768 key (v0.10), always derived from `nk`, so wallet files and recovery
+    /// phrases did not change.
+    kem: KemSecret,
 }
 
 impl Keys {
+    fn assemble(nk: Fr, view: StaticSecret) -> Self {
+        let kem = KemSecret::from_nk(&nk);
+        Self { nk, view, kem }
+    }
+
     pub fn generate<R: RngCore>(rng: &mut R) -> Self {
         let mut vb = [0u8; 32];
         rng.fill_bytes(&mut vb);
-        Self { nk: random_fr(rng), view: StaticSecret::from(vb) }
+        let nk = random_fr(rng);
+        Self::assemble(nk, StaticSecret::from(vb))
     }
 
     /// TESTS ONLY: keys derived from a public label. Never use for real funds.
@@ -190,7 +527,6 @@ impl Keys {
     /// Keys of address number `index` of a recovery-phrase wallet (v0.9.8), from the phrase's 32 bytes.
     /// NEVER change this: every phrase wallet would restore to a different address (see phrase.rs tests).
     pub fn from_phrase_entropy(entropy: &[u8; 32], index: u32) -> Self {
-        use zeroize::Zeroize;
         let mut input = [0u8; 36];
         input[..32].copy_from_slice(entropy);
         input[32..].copy_from_slice(&index.to_le_bytes());
@@ -200,7 +536,7 @@ impl Keys {
         let vb = blake3::derive_key("latens wallet-phrase v1 view", &input);
         input.zeroize();
         wide.zeroize();
-        Self { nk, view: StaticSecret::from(vb) }
+        Self::assemble(nk, StaticSecret::from(vb))
     }
 
     /// Secret key file contents: nk (32 bytes) || X25519 view secret (32 bytes).
@@ -217,15 +553,20 @@ impl Keys {
         }
         let nk = fr_from_bytes(b[..32].try_into().ok()?)?;
         let vb: [u8; 32] = b[32..].try_into().ok()?;
-        Some(Self { nk, view: StaticSecret::from(vb) })
+        Some(Self::assemble(nk, StaticSecret::from(vb)))
     }
 
+    /// The full (v0.10 "long") address, with the ML-KEM key. `.short()` gives the old form.
     pub fn address(&self) -> Address {
-        Address { owner: owner_of(self.nk), enc_pk: PublicKey::from(&self.view).to_bytes() }
+        Address {
+            owner: owner_of(self.nk),
+            enc_pk: PublicKey::from(&self.view).to_bytes(),
+            kem_pk: Some(self.kem.public_key()),
+        }
     }
 
     pub fn view_key(&self) -> ViewKey {
-        ViewKey { view: self.view.clone(), address: self.address() }
+        ViewKey { view: self.view.clone(), address: self.address(), kem: Some(self.kem.clone()) }
     }
 }
 
@@ -252,36 +593,69 @@ pub struct Received {
 }
 
 const VIEW_KEY_PREFIX: &str = "latens-view1:";
+/// v0.10 viewing key: also carries the ML-KEM seed, so it can read hybrid (post-quantum) memos.
+const VIEW_KEY_V2_PREFIX: &str = "latens-view2:";
 
 /// Watch-only capability: sees incoming payments (amounts included), can't spend.
 #[derive(Clone)]
 pub struct ViewKey {
     view: StaticSecret,
     address: Address,
+    /// None for an old `latens-view1:` key: it can't open payments made to the long address.
+    kem: Option<KemSecret>,
 }
 
 impl ViewKey {
-    /// Shareable text form: `latens-view1:` + hex(view secret || owner tag). It lets whoever
-    /// holds it SEE every payment ever received by this wallet. It cannot spend, and it cannot
-    /// be revoked once shared.
+    /// Shareable text form: `latens-view2:` + hex(view secret || owner tag || ML-KEM seed)
+    /// (`latens-view1:` without the seed for old keys). It lets whoever holds it SEE every
+    /// payment ever received by this wallet. It cannot spend, and it cannot be revoked once
+    /// shared.
     pub fn to_text(&self) -> String {
-        let mut b = [0u8; 64];
-        b[..32].copy_from_slice(&self.view.to_bytes());
-        b[32..].copy_from_slice(&fr_to_bytes(&self.address.owner));
-        format!("{VIEW_KEY_PREFIX}{}", hex::encode(b))
+        let mut b = Vec::with_capacity(64 + KEM_SEED_LEN);
+        b.extend_from_slice(&self.view.to_bytes());
+        b.extend_from_slice(&fr_to_bytes(&self.address.owner));
+        let text = match &self.kem {
+            Some(k) => {
+                b.extend_from_slice(&k.seed);
+                format!("{VIEW_KEY_V2_PREFIX}{}", hex::encode(&b))
+            }
+            None => format!("{VIEW_KEY_PREFIX}{}", hex::encode(&b)),
+        };
+        b.zeroize();
+        text
     }
 
     pub fn from_text(s: &str) -> Option<Self> {
-        let h = s.trim().strip_prefix(VIEW_KEY_PREFIX)?;
-        let b = hex::decode(h).ok()?;
-        if b.len() != 64 {
+        let s = s.trim();
+        let (h, want) = match (s.strip_prefix(VIEW_KEY_V2_PREFIX), s.strip_prefix(VIEW_KEY_PREFIX)) {
+            (Some(h), _) => (h, 64 + KEM_SEED_LEN),
+            (_, Some(h)) => (h, 64),
+            _ => return None,
+        };
+        let mut b = hex::decode(h).ok()?;
+        if b.len() != want {
+            b.zeroize();
             return None;
         }
         let vb: [u8; 32] = b[..32].try_into().ok()?;
-        let owner = fr_from_bytes(b[32..].try_into().ok()?)?;
+        let owner = fr_from_bytes(b[32..64].try_into().ok()?)?;
+        let kem = (want > 64).then(|| {
+            let mut seed = [0u8; KEM_SEED_LEN];
+            seed.copy_from_slice(&b[64..]);
+            let k = KemSecret::from_seed(seed);
+            seed.zeroize();
+            k
+        });
+        b.zeroize();
         let view = StaticSecret::from(vb);
         let enc_pk = PublicKey::from(&view).to_bytes();
-        Some(Self { view, address: Address { owner, enc_pk } })
+        let kem_pk = kem.as_ref().map(|k| k.public_key());
+        Some(Self { view, address: Address { owner, enc_pk, kem_pk }, kem })
+    }
+
+    #[cfg(test)]
+    pub fn open_memo_for_test(&self, memo: &[u8]) -> Option<(u64, Fr, PaymentId)> {
+        decrypt_memo(&self.view, &self.address.enc_pk, self.kem.as_ref(), memo)
     }
 
     /// Outputs of one tx that belong to this key: (output index, note, payment id).
@@ -292,7 +666,7 @@ impl ViewKey {
         };
         for j in 0..N_OUT {
             let Some((value, blind, payment_id)) =
-                decrypt_memo(&self.view, &self.address.enc_pk, &tx.memos[j])
+                decrypt_memo(&self.view, &self.address.enc_pk, self.kem.as_ref(), &tx.memos[j])
             else {
                 continue;
             };
@@ -385,11 +759,30 @@ pub struct Wallet {
     /// Nullifiers of our own txs that were sent (or relayed offline) but aren't mined.
     /// Excluded from the balance so we don't double-spend ourselves while offline.
     pending_nullifiers: HashSet<Hash>,
+    /// Memo layout for the next transaction (the chain's rule for the next block height).
+    /// `sync` keeps it current.
+    memo_format: MemoFormat,
 }
 
 impl Wallet {
     pub fn new(keys: Keys) -> Self {
-        Self { keys, notes: Vec::new(), seen_nullifiers: HashSet::new(), pending_nullifiers: HashSet::new() }
+        Self {
+            keys,
+            notes: Vec::new(),
+            seen_nullifiers: HashSet::new(),
+            pending_nullifiers: HashSet::new(),
+            memo_format: MemoFormat::Classic,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_memo_format(&mut self, format: MemoFormat) {
+        self.memo_format = format;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn memo_format(&self) -> MemoFormat {
+        self.memo_format
     }
 
     pub fn set_pending(&mut self, nullifiers: HashSet<Hash>) {
@@ -407,6 +800,7 @@ impl Wallet {
     /// Local rescan against a (fully verified) chain object.
     pub fn sync(&mut self, chain: &Blockchain) {
         self.sync_blocks(&chain.genesis_notes, &chain.blocks[1..]);
+        self.memo_format = chain.next_memo_format();
     }
 
     /// Local rescan from raw blocks (post-genesis): finds incoming notes and marks spent
@@ -478,7 +872,7 @@ impl Wallet {
         let spends: Vec<(Note, Fr, usize)> =
             picked.iter().map(|n| (n.note, self.keys.nk, n.leaf_index)).collect();
         let me = self.keys.address();
-        build_transfer(ps, tree, &spends, [(amount, to), (change, &me)], fee, payment_id, rng)
+        build_transfer(ps, tree, &spends, [(amount, to), (change, &me)], fee, payment_id, self.memo_format, rng)
             .map_err(WalletError::Spend)
     }
 
@@ -506,7 +900,7 @@ impl Wallet {
             }
             let amount = u64::try_from(total - fee as u128).map_err(|_| WalletError::AmountTooLarge)?;
             let spends: Vec<(Note, Fr, usize)> = group.iter().map(|n| (n.note, self.keys.nk, n.leaf_index)).collect();
-            let (tx, notes_out) = build_transfer(ps, tree, &spends, [(amount, to), (0, &me)], fee, &NO_PAYMENT_ID, rng)
+            let (tx, notes_out) = build_transfer(ps, tree, &spends, [(amount, to), (0, &me)], fee, &NO_PAYMENT_ID, self.memo_format, rng)
                 .map_err(WalletError::Spend)?;
             out.push((tx, amount, notes_out[0]));
         }
@@ -515,4 +909,84 @@ impl Wallet {
         }
         Ok(out)
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Security review (Dec 2026) regression tests (v0.10 pre-bounty review). Throwaway keys only.
+// ---------------------------------------------------------------------------------------
+#[cfg(test)]
+mod rt1_poc {
+    use super::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    fn rng() -> StdRng {
+        StdRng::from_seed([7u8; 32])
+    }
+
+
+    /// RT1-SOUND: hybrid round trip, each half alone fails, tampering fails, KEM-pk substitution
+    /// is caught by the fingerprint, short form gives x25519-only fallback.
+    #[test]
+    fn rt1_hybrid_sound_properties() {
+        let k = Keys::from_seed("rt1-hybrid");
+        let a = k.address();
+        let vk = k.view_key();
+        let blind = random_fr(&mut rng());
+        let id = parse_payment_id("trade-5").unwrap();
+        let m = encrypt_memo(&mut rng(), &a, 42, &blind, &id, MemoFormat::Hybrid).unwrap();
+        assert_eq!(m.len(), MEMO_LEN_V2);
+        assert_eq!(vk.open_memo_for_test(&m).map(|x| (x.0, x.2)), Some((42, id)));
+        // view1-style key (no KEM) cannot read a hybrid memo to the long address
+        let v1 = ViewKey { kem: None, ..vk.clone() };
+        assert!(v1.open_memo_for_test(&m).is_none());
+        // tamper KEM ciphertext / body / epk
+        for pos in [0usize, 40, 32 + KEM_CT_LEN - 1, 32 + KEM_CT_LEN + 3, MEMO_LEN_V2 - 1] {
+            let mut t = m.clone();
+            t[pos] ^= 1;
+            assert!(vk.open_memo_for_test(&t).is_none(), "tamper at {pos}");
+        }
+        // swap the KEM key in the address: different fingerprint, and the owner cannot read it
+        let other = Keys::from_seed("rt1-other").address();
+        let forged = Address { kem_pk: other.kem_pk, ..a };
+        assert_ne!(forged.fingerprint(), a.fingerprint());
+        let m2 = encrypt_memo(&mut rng(), &forged, 1, &blind, &id, MemoFormat::Hybrid).unwrap();
+        assert!(vk.open_memo_for_test(&m2).is_none());
+        // short form: same length, x25519-only, still readable; fingerprint differs from long
+        let m3 = encrypt_memo(&mut rng(), &a.short(), 9, &blind, &id, MemoFormat::Hybrid).unwrap();
+        assert_eq!(m3.len(), MEMO_LEN_V2);
+        assert_eq!(vk.open_memo_for_test(&m3).map(|x| x.0), Some(9));
+        assert_ne!(a.short().fingerprint(), a.fingerprint());
+        // hex case variants: same address, same fingerprint
+        let h = a.short().to_hex();
+        assert_eq!(Address::parse(&h.to_uppercase()).unwrap().fingerprint(), a.short().fingerprint());
+        // long address: any 1-char change or case flip is refused (checksum)
+        let t = a.to_text();
+        let mut flipped = 0;
+        for i in (5..t.len()).step_by(97) {
+            let c = t.as_bytes()[i] as char;
+            let alt = if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { continue };
+            let s = format!("{}{}{}", &t[..i], alt, &t[i + 1..]);
+            assert!(Address::parse(&s).is_none(), "case flip at {i} accepted");
+            flipped += 1;
+        }
+        assert!(flipped > 3);
+        // leading/trailing junk, extra '1', unicode look-alikes
+        assert!(Address::parse(&format!("ltnsq1{}", &t[5..])).is_none());
+        assert!(Address::parse(&t.replacen('A', "\u{0391}", 1)).is_none());
+        // view2 round trip
+        let vt = vk.to_text();
+        assert!(vt.starts_with("latens-view2:"));
+        assert_eq!(ViewKey::from_text(&vt).unwrap().address, a);
+    }
+
+    /// RT1-SOUND: ML-KEM key check (FIPS 203 modulus check) rejects non-canonical keys.
+    #[test]
+    fn rt1_kem_pk_modulus_check() {
+        let mut pk = Keys::from_seed("rt1-kem").address().kem_pk.unwrap();
+        assert!(kem_pk_is_valid(&pk));
+        pk[0] = 0xff;
+        pk[1] |= 0x0f; // first 12-bit coefficient = 4095 >= q
+        assert!(!kem_pk_is_valid(&pk), "non-canonical ML-KEM key accepted");
+    }
+
 }

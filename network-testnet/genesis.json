@@ -1,0 +1,36 @@
+{
+  "chain_id": "latens-testnet-pq-1",
+  "genesis_time": 1797346300,
+  "slot_secs": 30,
+  "validators": [
+    {
+      "public_key": "9c7aaa8d8207e617a45aa074d7d1d5facfa91e9526e6ad5964d8f667f600b32d",
+      "reward_address": "a28d3e6173a4abb8e36ac51f96647d2f3a1d2e18a7e81ad06ceeba2575451339b82a7d85f7b8069e38be3bfb332826ad294c192f8bd8923b48763eff4c732b14"
+    },
+    {
+      "public_key": "f8d6c845d8762a0af7d43a78f5d2d58b9c28df1901004a60264ad702286a8d99",
+      "reward_address": "3ca2b18757474fefe186ffedb12fb86ca544842c4587a4a4007f03d0f3b2052b4f92dfe2667e193ca9f5c324910ccdec7edd271b9a86fb35e39dffebfa5f7c75"
+    },
+    {
+      "public_key": "721d6ef2bb49c5ae0a487a0b968c834c6f2e7ae78ce2b3a5e40e3e68b4cbfcc0",
+      "reward_address": "1f5e8c2b1bc18ee41e163921c19d199f1cb59e56d31b12f66335d46564dffd1bb6dfd05760ebe87d5254249f8a0542649c108145cc9ba898a1d49deea7b8c14e"
+    }
+  ],
+  "treasury_address": "01ceed32d8ef84809552e228c6856475bcc881e48b6a3337961b361ba119de3ceba0bd380b1918e0ac45981a035028d759150e1b05592263f09baead053bae2a",
+  "founder_address": "09056a4e1e8bf948a6f5b55aa66c5f6735cec686d62df30f113d7305a11bd002ae7da8a4e1d3c41b43f146b9855e700e96107eb122a48b99b5719be072f21169",
+  "voucher_public_key": "3b6d3af0653e09108ad41b2222442101a82ff91ce888fd7f0c3a6d65e1eaaaef",
+  "allocations": [
+    {
+      "address": "01ceed32d8ef84809552e228c6856475bcc881e48b6a3337961b361ba119de3ceba0bd380b1918e0ac45981a035028d759150e1b05592263f09baead053bae2a",
+      "amount_ltns": "940000"
+    },
+    {
+      "address": "7d65655800a8a2d5d8ed6364ce28970c4ee527718dcdd61f4ca9ad85cdf07a0111188128c5faf1ac08592f66d234bbf5f9ed1774323fbd6e1122b2059f554378",
+      "amount_ltns": "6000"
+    },
+    {
+      "address": "823059634ec1205d864dc691fa9efb62fb57780b04d6d93c936a8def48269119386629be51602b892fec947cc9e6d5e35f18f8199178d84a570b7b94669d4a0a",
+      "amount_ltns": "4000"
+    }
+  ]
+}

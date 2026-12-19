@@ -7,6 +7,7 @@
 //!   host-secrets/          ONLY on the host's machine: validator key, treasury wallet,
 //!                          onion service keys. Never give this folder away.
 //!   latens-data/          created on first run: your wallet key, chain cache, tor state
+//!                          (the public testnet uses latens-testnet-data/ instead)
 //!   tor/ or tor-<arch>/    the official Tor Expert Bundle (started automatically)
 //!   i2p/                   i2pd, the I2P router (started automatically, v0.9.5)
 //!   yggdrasil/             yggstack, userspace Yggdrasil (started automatically, v0.9.5)
@@ -139,7 +140,7 @@ fn bridges_arg(args: &[String]) -> Bridges {
 /// as given by https://bridges.torproject.org).
 fn bridge_lines() -> Vec<String> {
     let base = base_dir();
-    for p in [base.join("latens-data").join("bridges.txt"), base.join("network").join("bridges.txt")] {
+    for p in [base.join("latens-data").join("bridges.txt"), base.join("latens-testnet-data").join("bridges.txt"), base.join("network").join("bridges.txt")] {
         let l = read_peers(&p);
         if !l.is_empty() {
             println!("[tor] using {} bridge line(s) from {}", l.len(), p.display());
@@ -457,7 +458,14 @@ fn wallet_command(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: 
 }
 
 /// The wallet app (ui.rs): opens in the browser, runs until the user quits.
-fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], addr: String, host_machine: bool, args: &[String], pass: &Option<String>) {
+/// This wallet's addresses, as `latens address --all` prints them.
+struct Addresses {
+    short: String,
+    long: String,
+    fingerprint: String,
+}
+
+fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], addr: Addresses, host_machine: bool, args: &[String], pass: &Option<String>) {
     let mut tb = [0u8; 16];
     getrandom::getrandom(&mut tb).expect("os randomness");
     let (nets_w, key_w, genesis_w, data_w, peers_w) =
@@ -471,7 +479,9 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
     let pass_w = pass.clone();
     let cfg = crate::ui::Config {
         token: hex::encode(tb),
-        address: addr,
+        address: addr.short,
+        long_address: addr.long,
+        fingerprint: addr.fingerprint,
         view_key,
         host_machine,
         wallet: Box::new(move |extra: &[String]| {
@@ -499,19 +509,44 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
             std::process::exit(0)
         }),
         open_browser: !args.iter().any(|a| a == "--no-browser") && std::env::var_os("LATENS_NO_BROWSER").is_none(),
+        chain_id: chain_id_of(genesis),
     };
     if let Err(e) = crate::ui::run(cfg) {
         eprintln!("could not start the wallet app ({e}); use `latens quickstart --text` for the text menu");
     }
 }
 
+/// The wallet's data folder next to the program. The public testnet keeps its own folder so a
+/// testnet wallet never reuses a mainnet wallet key, chain cache or Tor state, even if someone
+/// copies the testnet program into a mainnet Latens folder.
+fn data_folder_name(chain_id: &str) -> &'static str {
+    if chain_id == crate::chain::TESTNET_CHAIN_ID {
+        "latens-testnet-data"
+    } else {
+        "latens-data"
+    }
+}
+
+fn join_header(chain_id: &str) -> &'static str {
+    if chain_id == crate::chain::MAINNET_CHAIN_ID {
+        "=== Latens Mainnet Beta (unaudited; payments are final) ===\n"
+    } else {
+        "=== Latens TESTNET (test coins have no value; unaudited test software) ===\n"
+    }
+}
+
+fn chain_id_of(genesis: &Path) -> String {
+    crate::genesis::GenesisFile::load(genesis).map(|g| g.chain_id).unwrap_or_default()
+}
+
 fn join(args: &[String]) {
     let base = base_dir();
     let netdir = base.join("network");
-    let data = base.join("latens-data");
-    std::fs::create_dir_all(&data).ok();
-    println!("=== Latens Mainnet Beta (unaudited; payments are final) ===\n");
     let genesis = netdir.join("genesis.json");
+    let chain_id = chain_id_of(&genesis);
+    let data = base.join(data_folder_name(&chain_id));
+    std::fs::create_dir_all(&data).ok();
+    println!("{}", join_header(&chain_id));
     if !genesis.exists() {
         fail("network/genesis.json is missing. Ask whoever invited you for their `network` folder and put it next to this program.");
     }
@@ -547,10 +582,19 @@ fn join(args: &[String]) {
     };
     let pass = unlock_or_protect(&key, host_key_exists);
     let mut addr_cmd = Command::new(me());
-    addr_cmd.args(["address", "--key"]).arg(&key);
-    let addr = output_with_pass(addr_cmd, pass.as_deref())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    addr_cmd.args(["address", "--all", "--key"]).arg(&key);
+    let addr_out = output_with_pass(addr_cmd, pass.as_deref())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
+    let field = |name: &str| {
+        addr_out
+            .lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' ')))
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    // Short (128 hex, claims and older wallets) and long (v0.10, quantum-safe) forms.
+    let addr = Addresses { short: field("short"), long: field("long"), fingerprint: field("fingerprint") };
     mn::install_exit_handler();
     println!("[i2p] starting the bundled I2P router...");
     let i2p = Net::new(Tier::I2p, i2p_for(&data, "wallet", None).map(|s| s.socks));
@@ -613,7 +657,12 @@ fn join(args: &[String]) {
             let _ = mn::run_tied(&mut c);
         }
     };
-    println!("\nYour address (give this to people who send you coins):\n{addr}\n");
+    let shown = if addr.long.is_empty() { addr.short.clone() } else { addr.long.clone() };
+    println!("\nYour address (give this to people who send you coins):\n{shown}\n");
+    if !addr.fingerprint.is_empty() {
+        println!("Fingerprint (read it to a payer to check the address): {}", addr.fingerprint);
+        println!("For wallets older than v0.10, give the short address instead:\n{}\n", addr.short);
+    }
     loop {
         println!("\n[1] Check balance   [2] Send coins   [3] Show my address   [4] Network status   [q] Quit");
         match prompt("> ").as_str() {
@@ -638,11 +687,26 @@ fn join(args: &[String]) {
                 }
                 wallet(&["send", "--to", &to, "--amount", &amount, "--fee", &fee]);
             }
-            "3" => println!("{addr}"),
+            "3" => println!("{shown}\nfingerprint {}\nshort (older wallets): {}", addr.fingerprint, addr.short),
             "4" => show_status(),
             "q" | "Q" | "quit" | "exit" => break,
             _ => {}
         }
     }
     mn::kill_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn testnet_wallet_keeps_its_own_data_folder() {
+        assert_eq!(data_folder_name(crate::chain::MAINNET_CHAIN_ID), "latens-data");
+        assert_eq!(data_folder_name(crate::chain::TESTNET_CHAIN_ID), "latens-testnet-data");
+        assert_eq!(data_folder_name("latens-devnet"), "latens-data");
+        assert!(join_header(crate::chain::MAINNET_CHAIN_ID).contains("Mainnet Beta"));
+        assert!(join_header(crate::chain::TESTNET_CHAIN_ID).contains("TESTNET"));
+        assert!(!join_header(crate::chain::MAINNET_CHAIN_ID).contains("TESTNET"));
+    }
 }

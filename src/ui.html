@@ -66,6 +66,7 @@ header { display: flex; align-items: baseline; justify-content: space-between; g
 .dot.s0 { background: var(--amber); }
 .dot.s2 { background: transparent; box-shadow: inset 0 0 0 2px var(--off); }
 .status { margin-top: 10px; font-size: 14px; color: var(--ink-soft); min-height: 21px; }
+.testnet-banner { position: sticky; top: 0; z-index: 10; margin: 0 0 16px; padding: 10px 14px; border-radius: 9px; background: #b3261e; color: #ffffff; font: 600 15px/1.4 var(--sans); text-align: center; }
 .testnet { margin-top: 18px; padding: 8px 12px; border-left: 3px solid var(--amber); background: var(--pane); font-size: 14px; color: var(--ink-soft); }
 
 .balance { margin-top: 22px; padding: 22px 22px 18px; background: var(--pane); border: 1px solid var(--line); border-radius: 14px; }
@@ -105,6 +106,10 @@ input:focus, textarea:focus { border-color: var(--slate); }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .help { margin-top: 5px; font-size: 13px; color: var(--ink-soft); }
 .addr { display: block; padding: 12px; background: var(--pane); border: 1px solid var(--line); border-radius: 9px; font: 13px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
+.addr.long { max-height: 7.5em; overflow-y: auto; font-size: 12px; }
+.fp { font: 600 15px/1.4 var(--mono); letter-spacing: .04em; }
+details.older { margin-top: 18px; }
+details.older summary { cursor: pointer; font-size: 14px; color: var(--ink-soft); }
 .note { margin: 12px 0 0; font-size: 14px; color: var(--ink-soft); }
 .summary { padding: 14px; border: 1px solid var(--slate); border-radius: 10px; background: var(--pane); margin-bottom: 14px; }
 .summary b { font-weight: 600; }
@@ -125,12 +130,13 @@ footer { margin-top: 26px; }
 </head>
 <body>
 <main id="app">
+  <!--NETWORK-BANNER-->
   <header>
     <h1 class="brand"><svg viewBox="0 0 512 512" role="img" aria-label="Latens logo"><defs><linearGradient id="lm" x1="0.1" y1="0.1" x2="0.8" y2="1"><stop offset="0" stop-color="#c3b0ff"/><stop offset="1" stop-color="#6a38cf"/></linearGradient><linearGradient id="lr" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8f6df0"/><stop offset="1" stop-color="#4a24a8"/></linearGradient><radialGradient id="lg" cx="0.42" cy="0.55" r="0.5"><stop offset="0" stop-color="#7c4dff" stop-opacity="0.35"/><stop offset="1" stop-color="#7c4dff" stop-opacity="0"/></radialGradient><mask id="lc"><rect width="512" height="512" fill="black"/><circle cx="238" cy="270" r="108" fill="white"/><circle cx="276" cy="244" r="94" fill="black"/></mask></defs><path d="M256 40 L444 104 V252 C444 366 364 446 256 484 C148 446 68 366 68 252 V104 Z" fill="#0c0a17" stroke="url(#lr)" stroke-width="14" stroke-linejoin="round"/><path d="M256 40 L444 104 V252 C444 366 364 446 256 484 C148 446 68 366 68 252 V104 Z" fill="url(#lg)"/><rect width="512" height="512" fill="url(#lm)" mask="url(#lc)"/></svg><span>Latens</span></h1>
     <ul class="nets" id="nets" aria-label="Network connections"></ul>
   </header>
   <p class="status" id="status" role="status"></p>
-  <p class="testnet" role="note">Mainnet Beta (unaudited). Payments are final. Only use what you can afford to lose.</p>
+  <p class="testnet" role="note"><!--NETWORK-NOTE--></p>
 
   <section class="balance" aria-labelledby="bal-h">
     <h2 id="bal-h">Your balance</h2>
@@ -190,9 +196,16 @@ footer { margin-top: 26px; }
 
   <section class="panel" id="p-recv" role="tabpanel" aria-labelledby="t-recv" hidden>
     <h3>Your address</h3>
-    <p class="note">Give this to people who want to send you coins. It never appears on the chain.</p>
-    <code class="addr" id="myaddr" style="margin-top:12px"></code>
+    <p class="note">Give this to people who want to send you coins. It never appears on the chain. It is long because it carries a quantum-safe key: always use the Copy button rather than typing it.</p>
+    <code class="addr long" id="myaddr" style="margin-top:12px"></code>
     <div class="row"><button class="btn primary" id="copyaddr" type="button">Copy address</button></div>
+    <p class="note" id="fp-line" hidden>Fingerprint: <span class="fp" id="myfp"></span><br>If someone wants to check they have the right address, read them these 16 characters. Their wallet shows the same ones before they send.</p>
+    <details class="older" id="older" hidden>
+      <summary>Paying from a wallet older than v0.10?</summary>
+      <p class="note">Older wallets can't read the long address. Give them this short one instead. It reaches the same wallet, but payments to it are protected by today's encryption only, not the quantum-safe one.</p>
+      <code class="addr" id="myshort" style="margin-top:12px"></code>
+      <div class="row"><button class="btn" id="copyshort" type="button">Copy short address</button></div>
+    </details>
     <h3 style="margin-top:28px">Make an invoice</h3>
     <p class="note">An invoice is a note for the person paying you: your address, the amount and a reference like "trade-5". When they pay it, you can see which invoice it was.</p>
     <div class="two" style="margin-top:12px">
@@ -236,6 +249,7 @@ footer { margin-top: 26px; }
 
   <section class="panel" id="p-get" role="tabpanel" aria-labelledby="t-get" hidden>
     <p class="note"><b>Back up your wallet file before you put money in it.</b> Copy <code>my.wallet</code> to a USB stick and keep it somewhere safe. There is no recovery phrase, and nobody can restore a lost wallet for you.</p>
+    <div id="claim-block"<!--CLAIM-HIDDEN-->>
     <h3>Claim free LTNS</h3>
     <p class="note">The first 10,000 wallets can claim 5 free LTNS. Press the button: the app gets a claim code from the Latens website, solves a small anti-bot puzzle (about half a minute), and claims for you. The 5 LTNS unlock over 4 weeks.</p>
     <div class="row" style="margin-top:0"><button class="btn primary" id="cl-auto" type="button">Get my free LTNS</button></div>
@@ -247,9 +261,10 @@ footer { margin-top: 26px; }
     </div>
     <div class="row" style="margin-top:0"><button class="btn primary" id="cl-go" type="button">Claim</button></div>
     <p class="result" id="cl-msg" role="status" hidden></p>
+    </div>
 
-    <h3 style="margin-top:28px">Buy or receive LTNS</h3>
-    <p class="note" id="get-note">Buy LTNS with SOL at https://buy.latensnetwork.com/ (use your address from the Receive tab), or ask someone who has LTNS to send you some. Send them this request:</p>
+    <h3 style="margin-top:28px"><!--GET-HEADING--></h3>
+    <p class="note" id="get-note"><!--GET-NOTE--></p>
     <div class="field" style="margin-top:12px">
       <label for="request" class="sr">Request message</label>
       <textarea id="request" rows="5" readonly></textarea>
@@ -377,10 +392,15 @@ footer { margin-top: 26px; }
         $("status").textContent = "This page lost its key. Open the address shown in the Latens window again.";
         return;
       }
-      S.balance = j.balance; S.job = j.job; S.address = j.address; S.host = j.host;
+      S.balance = j.balance; S.job = j.job; S.short = j.address; S.address = j.long_address || j.address; S.host = j.host;
       renderNets(j.networks || []); renderBalance(); renderResult();
-      $("myaddr").textContent = j.address;
-      $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + j.address;
+      if ($("myaddr").textContent !== S.address) $("myaddr").textContent = S.address;
+      if (j.long_address) {
+        $("myfp").textContent = j.fingerprint; $("fp-line").hidden = false;
+        if ($("myshort").textContent !== j.address) $("myshort").textContent = j.address;
+        $("older").hidden = false;
+      }
+      $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + S.address;
       if (j.host) $("get-note").textContent = "This computer holds the network's treasury wallet, so you are the one who hands out coins. Use the Send tab with your friend's address. To ask someone else for coins, send them this request:";
       renderAnswer(j.ai || {});
       if (j.log) $("log").textContent = j.log;
@@ -435,6 +455,7 @@ footer { margin-top: 26px; }
   $("veil").addEventListener("click", function () { S.shown = !S.shown; renderBalance(); });
   $("refresh").addEventListener("click", function () { api("POST", "/api/refresh").then(poll); });
   $("copyaddr").addEventListener("click", function () { copy(S.address, this); });
+  $("copyshort").addEventListener("click", function () { copy(S.short || "", this); });
   $("copyreq").addEventListener("click", function () { copy($("request").value, this); });
 
   // fee choices: Minimum (default) and Fast (0.1% of the amount, never below 0.01).
@@ -484,9 +505,9 @@ footer { margin-top: 26px; }
   var AMT = /^(\d+\.?\d{0,9}|\.\d{1,9})$/;
   // Pasting an invoice (latens:ADDRESS?amount=5&id=trade-5) into "Send to" fills in the form.
   $("to").addEventListener("input", function () {
-    var m = /^latens:([0-9a-fA-F]{128})(?:\?(.*))?$/.exec($("to").value.replace(/\s+/g, ""));
+    var m = /^latens:([0-9a-fA-F]{128}|ltnsq[1-9A-HJ-NP-Za-km-z]+)(?:\?(.*))?$/.exec($("to").value.replace(/\s+/g, ""));
     if (!m) return;
-    $("to").value = m[1].toLowerCase();
+    $("to").value = /^ltnsq/.test(m[1]) ? m[1] : m[1].toLowerCase();
     (m[2] || "").split("&").forEach(function (kv) {
       var p = kv.split("="), k = p[0], v = p[1] || "";
       if (k === "amount" && AMT.test(v) && !/^[0.]*$/.test(v)) { $("amount").value = v; $("amount").dispatchEvent(new Event("input")); }
@@ -498,14 +519,19 @@ footer { margin-top: 26px; }
   $("sendform").addEventListener("submit", function (e) {
     e.preventDefault();
     var v = clean();
-    if (!/^[0-9a-fA-F]{128}$/.test(v.to)) return bad("That address is not valid. It should be 128 letters and numbers.");
+    if (!/^([0-9a-fA-F]{128}|ltnsq[1-9A-HJ-NP-Za-km-z]{1600,1800})$/.test(v.to)) return bad("That address is not valid. Check that you copied all of it: a long address is about 1,700 characters and starts with ltnsq.");
     if (!/^(\d+\.?\d{0,9}|\.\d{1,9})$/.test(v.amount) || /^[0.]*$/.test(v.amount)) return bad("Enter an amount greater than zero, like 5 or 0.25.");
     if (!/^(\d+\.?\d{0,9}|\.\d{1,9})$/.test(v.fee)) return bad("Enter a fee like 0.001.");
     if (v.ref && !refOk(v.ref)) return bad("The reference can have 1 to 16 letters, numbers, dots, dashes or underscores, like trade-5.");
     $("result").hidden = true;
-    S.sendCache = v;
-    $("confirm-text").textContent = "Send " + v.amount + " LTNS to " + short(v.to) + (v.ref ? " (reference " + v.ref + ")" : "") + ". Fee: " + v.fee + " LTNS. This cannot be undone.";
-    $("confirm").hidden = false; $("review").hidden = true;
+    // The program checks the whole address (typos, keys) and gives its fingerprint to compare.
+    api("POST", "/api/check-address", "to=" + encodeURIComponent(v.to)).then(function (j) {
+      if (j._status !== 200) return bad(j.error || "That address is not valid.");
+      S.sendCache = v;
+      var kind = j.long ? "" : " WARNING: this is an older short address. It has no typo check, so one wrong character sends the coins to nobody: check every character, or better, ask for their long address. Payments to it get today's encryption only, not the quantum-safe one.";
+      $("confirm-text").textContent = "Send " + v.amount + " LTNS to " + short(v.to) + " (fingerprint " + j.fingerprint + ")" + (v.ref ? ", reference " + v.ref : "") + ". Fee: " + v.fee + " LTNS. This cannot be undone." + kind;
+      $("confirm").hidden = false; $("review").hidden = true;
+    });
   });
   $("confirm-no").addEventListener("click", function () { $("confirm").hidden = true; $("review").hidden = false; });
   $("confirm-yes").addEventListener("click", function () {
@@ -567,7 +593,7 @@ footer { margin-top: 26px; }
     api("GET", "/api/claimcfg").then(function (c) {
       if (!c.url) return fail("Automatic claims are not open yet. They open at launch.");
       if (!S.address) return fail("Your address has not loaded yet. Try again in a moment.");
-      var addr = S.address.toLowerCase();
+      var addr = (S.short || S.address).toLowerCase(); // the claim site takes the short (hex) address
       note("cl-msg", true, "Asking the Latens website for a claim code…");
       return remote(c.url + "api/claim/challenge").then(function (ch) {
         if (ch._status !== 200 || !ch.challenge) return fail(ch.error || "The claim website is not answering. Try again later.");
