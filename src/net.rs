@@ -42,8 +42,8 @@
 //! admission, BFT finality, and mixnet-grade timing protection.
 
 use crate::chain::{
-    Block, Blockchain, Claim, Equivocation, Hash, Mempool, NetworkBouncer, ReorgError, ZKTransaction, FINALITY_DEPTH,
-    MAX_TXS_PER_BLOCK,
+    Block, Blockchain, Claim, Equivocation, Hash, Mempool, NetworkBouncer, ReorgError, ValidatorSigCheck, ZKTransaction,
+    FINALITY_DEPTH, MAX_TXS_PER_BLOCK,
 };
 use crate::clearnet::{self, ClearnetConfig, ClearnetSync};
 use crate::relay::{RelayInsert, RelayStore};
@@ -291,6 +291,15 @@ impl SeenSet {
     }
     pub(crate) fn contains(&self, h: &Hash) -> bool {
         self.set.contains(h)
+    }
+    /// Takes `h` out again (e.g. a tx that failed verification only because we were behind),
+    /// so a later copy of it is looked at instead of ignored for good.
+    pub(crate) fn forget(&mut self, h: &Hash) {
+        if self.set.remove(h) {
+            if let Some(i) = self.order.iter().rposition(|x| x == h) {
+                self.order.remove(i);
+            }
+        }
     }
 }
 
@@ -599,6 +608,7 @@ pub async fn fetch_fork(
     start: u64,
     our_hashes: &[Hash],
     peer_height: u64,
+    sig: &ValidatorSigCheck,
 ) -> io::Result<Option<(u64, Vec<Block>)>> {
     let our_tip = start + our_hashes.len() as u64 - 1;
     if peer_height < our_tip {
@@ -620,19 +630,44 @@ pub async fn fetch_fork(
     }
     let want = (our_tip - fork_height).max(1);
     let limit = (FINALITY_DEPTH * 2).max(want);
+    // Check every block as it arrives (height, parent link, signed by one of our validators)
+    // and cap the total size, so a peer can't make us hold a big junk branch in memory before
+    // `Blockchain::reorg` gets to look at it. Full validation still happens in `reorg`.
     let mut branch: Vec<Block> = Vec::new();
+    let mut prev = our_hashes[common - 1];
+    let mut bytes: u64 = 0;
     while (branch.len() as u64) < limit {
         let bs = s.get_blocks(fork_height + 1 + branch.len() as u64).await?;
         if bs.is_empty() {
             break;
         }
-        branch.extend(bs);
+        for b in bs {
+            if b.header.block_number != fork_height + 1 + branch.len() as u64 || b.header.parent_hash != prev {
+                return Err(invalid("peer's branch is not linked; refusing it"));
+            }
+            if !sig.signed(&b.header) {
+                return Err(invalid("peer's branch has a block not signed by a validator; refusing it"));
+            }
+            bytes = bytes.saturating_add(codec().serialized_size(&b).unwrap_or(u64::MAX));
+            if bytes > MAX_FORK_BRANCH_BYTES {
+                return Err(invalid("peer's branch is too large; refusing it"));
+            }
+            prev = b.header.block_hash();
+            branch.push(b);
+            if branch.len() as u64 >= limit {
+                break;
+            }
+        }
     }
     if (branch.len() as u64) < want {
         return Ok(None);
     }
     Ok(Some((fork_height, branch)))
 }
+
+/// Most a competing branch may weigh while it is downloaded for fork choice (far more than
+/// any honest branch of up to 2 x FINALITY_DEPTH blocks).
+pub const MAX_FORK_BRANCH_BYTES: u64 = 256 << 20;
 
 /// Our hashes from `max(finalized, tip - FINALITY_DEPTH)` to the tip (the reorg-able window).
 pub fn reorg_window(chain: &Blockchain) -> (u64, Vec<Hash>) {
@@ -715,7 +750,7 @@ pub async fn sync_chain_hybrid(
     let mut added = 0usize;
     let tips = overlay_tips(t, peers, TIP_QUORUM).await;
     if let Some(cn) = clearnet.filter(|c| c.has_peers()) {
-        loop {
+        'clearnet: loop {
             if added >= MAX_WALLET_SYNC_BLOCKS {
                 return Err(invalid("sync limit reached"));
             }
@@ -732,9 +767,15 @@ pub async fn sync_chain_hybrid(
                 let from = plan.from_height + (w * HYBRID_WINDOW) as u64;
                 let Ok(blocks) = cn.fetch_verified(from, window).await else { break };
                 for b in &blocks {
-                    chain
-                        .apply_block(b, now_secs())
-                        .map_err(|e| invalid(format!("overlay-vouched block {} is invalid: {e:?}", b.header.block_number)))?;
+                    // A bad clearnet block must not take the wallet offline: stop the clearnet
+                    // lane and finish over the overlay, which validates everything itself.
+                    if let Err(e) = chain.apply_block(b, now_secs()) {
+                        eprintln!(
+                            "[sync] clearnet block {} is invalid ({e:?}); finishing over the overlay",
+                            b.header.block_number
+                        );
+                        break 'clearnet;
+                    }
                     added += 1;
                     progressed = true;
                 }
@@ -797,7 +838,8 @@ pub async fn sync_chain_hybrid(
                 let tied = tips.iter().find(|p| &p.peer == peer && p.height == chain.tip_height() && p.hash != chain.tip_hash());
                 if let Some(tp) = tied {
                     let (start, ours) = reorg_window(chain);
-                    if let Ok(Some((fork_h, branch))) = fetch_fork(t, peer, start, &ours, tp.height).await {
+                    let sig = chain.validator_sig_check();
+                    if let Ok(Some((fork_h, branch))) = fetch_fork(t, peer, start, &ours, tp.height, &sig).await {
                         if let Ok(orphaned) = chain.reorg(fork_h, &branch, now_secs()) {
                             println!("[fork] tie-break at height {fork_h}: dropped {} block(s), adopted {}", orphaned.len(), branch.len());
                             added += branch.len();
@@ -819,7 +861,8 @@ pub async fn sync_chain_hybrid(
                     }
                 };
                 let (start, ours) = reorg_window(chain);
-                match fetch_fork(t, peer, start, &ours, peer_h).await {
+                let sig = chain.validator_sig_check();
+                match fetch_fork(t, peer, start, &ours, peer_h, &sig).await {
                     Ok(Some((fork_h, branch))) => match chain.reorg(fork_h, &branch, now_secs()) {
                         Ok(orphaned) => {
                             println!(
@@ -1326,10 +1369,14 @@ impl Node {
     // ---- Dandelion++ ----
     async fn on_stem(self: &Arc<Self>, tx: ZKTransaction, hops: u8) {
         let id = tx.id();
+        // Marked seen while it is checked (so copies arriving meanwhile aren't verified twice),
+        // but forgotten again if the check fails: a valid tx we couldn't check yet (we were a
+        // block behind, or every verifier slot was busy) must not be ignored for good.
         if !self.lock_state().seen_stem.insert(id) {
             return;
         }
         if !self.verify_tx(&tx, false).await {
+            self.lock_state().seen_stem.forget(&id);
             return;
         }
         let decision = {
@@ -1672,11 +1719,12 @@ impl Node {
     /// download the peer's branch, and switch only if it is strictly longer and fully valid.
     /// Orphaned txs go back into the mempool.
     async fn resolve_fork(self: &Arc<Self>, peer: &str, peer_height: u64) {
-        let (start, ours) = {
+        let (start, ours, sig) = {
             let st = self.lock_state();
-            reorg_window(&st.chain)
+            let (start, ours) = reorg_window(&st.chain);
+            (start, ours, st.chain.validator_sig_check())
         };
-        let (fork_h, branch) = match fetch_fork(&self.transport, peer, start, &ours, peer_height).await {
+        let (fork_h, branch) = match fetch_fork(&self.transport, peer, start, &ours, peer_height, &sig).await {
             Ok(Some(x)) => x,
             Ok(None) => return,
             Err(e) => {
@@ -2155,4 +2203,105 @@ mod tests {
         assert_eq!(read_onion_address(&dir, 9735), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ======================= security review (Dec 2026) regression tests, test-only =======================
+#[cfg(test)]
+mod rt2_poc_net {
+    use super::*;
+    use crate::chain::{
+        GenesisSpec, ProofVerifier, Validator, ZKTransaction, GENESIS_CIRCULATING_GRAINS,
+    };
+    use crate::transport::TransportConfig;
+    use crate::zk::{fr_to_bytes, Fr};
+
+    struct AcceptAll;
+    impl ProofVerifier for AcceptAll {
+        fn verify(&self, _: &ZKTransaction) -> bool {
+            true
+        }
+    }
+    const G0: u64 = 1_700_000_000;
+    const SLOT: u64 = 10;
+
+    fn keys() -> Vec<SigningKey> {
+        (0..3u8).map(|i| SigningKey::from_bytes(&blake3::derive_key("rt2 throwaway validator", &[i]))).collect()
+    }
+    fn spec(k: &[SigningKey]) -> GenesisSpec {
+        GenesisSpec {
+            chain_id: "rt2-local".into(),
+            genesis_time: G0,
+            slot_secs: SLOT,
+            validators: k.iter().enumerate().map(|(i, s)| Validator { key: s.verifying_key(), reward_owner: Fr::from(100 + i as u64) }).collect(),
+            treasury_owner: Fr::from(7),
+            founder_owner: Fr::from(8),
+            allocations: vec![(Fr::from(9), GENESIS_CIRCULATING_GRAINS)],
+            voucher_key: SigningKey::from_bytes(&[42; 32]).verifying_key(),
+        }
+    }
+    fn chain(k: &[SigningKey]) -> Blockchain {
+        Blockchain::new(Arc::new(AcceptAll), spec(k)).unwrap()
+    }
+    fn node(c: Blockchain) -> Arc<Node> {
+        let cfg = NodeConfig {
+            transport: TransportConfig { i2p_socks: None, yggdrasil: false, tor_socks: None, ..TransportConfig::default() },
+            listen: "127.0.0.1:1".parse().unwrap(),
+            listen_yggdrasil: None,
+            bootstrap: vec![],
+            max_inbound: 8,
+            offline_after: 60,
+            ble_fallback: false,
+            lan_relay: false,
+            clearnet: None,
+            signed_slot_file: None,
+        };
+        Node::new(cfg, c, None)
+    }
+    fn tx_on(c: &Blockchain, seed: u64) -> ZKTransaction {
+        ZKTransaction {
+            anchor: c.state.state_root(),
+            nullifiers: [fr_to_bytes(&Fr::from(seed * 4 + 1)), fr_to_bytes(&Fr::from(seed * 4 + 2))],
+            output_commitments: [fr_to_bytes(&Fr::from(seed * 4 + 3)), fr_to_bytes(&Fr::from(seed * 4 + 4))],
+            memos: [vec![0u8; crate::wallet::MEMO_LEN], vec![0u8; crate::wallet::MEMO_LEN]],
+            serialized_proof: vec![0u8; 128],
+            priority_fee: MIN_RELAY_FEE,
+        }
+    }
+
+    /// RT2-03: a stem tx that arrives while this node is one block behind the wallet (unknown
+    /// anchor) — or while all 4 verifier slots are busy — is marked "seen" BEFORE it is checked,
+    /// so the same valid tx is ignored by this node forever after (until 20,000 other stems).
+    #[tokio::test]
+    async fn rt2_03_stem_tx_rejected_while_behind_is_accepted_on_resend() {
+        let k = keys();
+        let mut wallet_view = chain(&k);
+        // block 1 carries one tx so the note-tree root (the anchor) changes
+        let ts = G0 + SLOT;
+        let t0 = tx_on(&wallet_view, 0);
+        let b1 = wallet_view.build_block(&k[wallet_view.proposer_index_at(ts)], vec![t0], ts).unwrap();
+        assert_eq!(b1.transactions.len(), 1);
+        wallet_view.apply_block(&b1, ts).unwrap();
+        let tx = tx_on(&wallet_view, 1); // anchored at the root after block 1
+
+        let n = node(chain(&k)); // node still at genesis (one block behind the wallet)
+        n.on_stem(tx.clone(), 0).await;
+        assert_eq!(n.lock_state().mempool.len(), 0, "unknown anchor: rejected (expected)");
+
+        // The node catches up; the tx is now fully valid for it.
+        {
+            let mut st = n.lock_state();
+            st.chain.apply_block(&b1, G0 + SLOT).unwrap();
+            assert!(st.chain.state.validate_tx(&tx).is_ok(), "tx is valid now");
+        }
+        // Wallet resubmits the very same tx (outbox resend) to this node: now accepted
+        // (regression for RT2-03: it used to be marked seen before verification and dropped).
+        n.on_stem(tx.clone(), 0).await;
+        assert_eq!(n.lock_state().mempool.len(), 1, "valid resend must be accepted after a failed first check");
+
+        // Control: a node that was already caught up accepts it.
+        let ok = node(wallet_view);
+        ok.on_stem(tx, 0).await;
+        assert_eq!(ok.lock_state().mempool.len(), 1);
+    }
+
 }

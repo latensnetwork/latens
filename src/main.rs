@@ -1104,7 +1104,7 @@ fn check_receipt(chain: &Blockchain, args: &[String]) {
     if let Some(a) = flag(args, "--to") {
         let to = Address::from_hex(&a).unwrap_or_else(|| die("bad --to address"));
         if zk::fr_to_bytes(&to.owner) != v.owner {
-            die("this proof is for a DIFFERENT recipient than --to");
+            die("NOT VALID FOR YOU: this receipt is for a payment to a different wallet, not to --to (this wallet)");
         }
     }
     if let Some(a) = flag(args, "--amount") {

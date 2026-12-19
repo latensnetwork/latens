@@ -690,7 +690,15 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                     if !is_proof(&proof) {
                         return json(&mut s, 400, "{\"error\":\"That does not look like a Latens receipt. It starts with latens-proof1: and has no spaces.\"}");
                     }
-                    args.extend(["verify-receipt".to_string(), "--proof".to_string(), proof]);
+                    // Check the receipt is for a payment to THIS wallet: without --to, a customer
+                    // could show a receipt for a payment they made to themselves.
+                    args.extend([
+                        "verify-receipt".to_string(),
+                        "--proof".to_string(),
+                        proof,
+                        "--to".to_string(),
+                        sh.cfg.address.clone(),
+                    ]);
                 }
                 path => {
                     if !id.is_empty() && !is_reference(&id) {
@@ -898,5 +906,106 @@ mod tests {
     fn references_follow_the_wallet_rule() {
         assert!(is_reference("trade-5") && is_reference("00112233445566778899aabbccddeeff"));
         assert!(!is_reference("") && !is_reference("two words") && !is_reference("send") && !is_reference("a-very-long-reference-x"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Security review (Dec 2026) regression tests: drive the real request handler over a loopback socket with a fake
+// wallet child that only records the argv it would have been given.
+// ---------------------------------------------------------------------------------------
+#[cfg(test)]
+mod rt1_poc {
+    use super::*;
+    use std::net::TcpListener;
+
+    const TOKEN: &str = "00112233445566778899aabbccddeeff";
+
+    fn shared(calls: Arc<Mutex<Vec<Vec<String>>>>, port: u16) -> Arc<Shared> {
+        let cfg = Config {
+            token: TOKEN.into(),
+            address: "ab".repeat(64),
+            view_key: "latens-view1:dummy".into(),
+            host_machine: false,
+            wallet: Box::new(move |a: &[String]| {
+                calls.lock().unwrap().push(a.to_vec());
+                (true, "[verified] 1000 LTNS to recipient tag 0a0b0c0d0e0f... in block 5 (final). This proves the payment, not who paid.\n".into())
+            }),
+            networks: Box::new(Vec::new),
+            on_quit: Box::new(|| {}),
+            open_browser: false,
+        };
+        Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), port })
+    }
+
+    /// Sends one raw HTTP request to `handle` and returns the response text.
+    fn req(sh: &Arc<Shared>, l: &TcpListener, raw: String) -> String {
+        let port = l.local_addr().unwrap().port();
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (s, _) = l.accept().unwrap();
+        c.write_all(raw.as_bytes()).unwrap();
+        handle(sh.clone(), s);
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out
+    }
+
+    fn post(path: &str, body: &str, port: u16) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn wait_idle(sh: &Arc<Shared>) {
+        for _ in 0..200 {
+            if !sh.busy.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// RT1-01: "Check receipt" in the app never tells the wallet who the receipt must be for.
+    /// The child gets only `verify-receipt --proof P` (no --to of this wallet), so a receipt for a
+    /// payment to ANYONE (e.g. the "customer" paying themselves) is shown as a green "verified".
+    #[test]
+    fn rt1_app_receipt_check_binds_to_this_wallet() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sh = shared(calls.clone(), port);
+        let proof = format!("latens-proof1:{}", "ab".repeat(117));
+        let r = req(&sh, &l, post("/api/verify", &format!("proof={proof}"), port));
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        wait_idle(&sh);
+        let argv = calls.lock().unwrap()[0].clone();
+        // Regression for RT1-01: the check must ask "was THIS wallet paid?".
+        assert_eq!(argv, vec!["verify-receipt".to_string(), "--proof".into(), proof, "--to".into(), sh.cfg.address.clone()]);
+    }
+
+
+    /// RT1-SOUND: wrong Host (DNS rebinding), missing/bad token, oversize body are refused.
+    #[test]
+    fn rt1_ui_gatekeeping_sound() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sh = shared(calls.clone(), port);
+        let rebind = format!("GET /api/viewkey HTTP/1.1\r\nHost: evil.example:{port}\r\nX-Latens-Token: {TOKEN}\r\n\r\n");
+        assert!(req(&sh, &l, rebind).starts_with("HTTP/1.1 403"));
+        let notoken = format!("GET /api/viewkey HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert!(req(&sh, &l, notoken).starts_with("HTTP/1.1 403"));
+        let badtok = format!("GET /api/viewkey HTTP/1.1\r\nHost: localhost:{port}\r\nX-Latens-Token: {}\r\n\r\n", "0".repeat(32));
+        assert!(req(&sh, &l, badtok).starts_with("HTTP/1.1 403"));
+        let preflight = format!("OPTIONS /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\n\r\n");
+        let p = req(&sh, &l, preflight);
+        assert!(!p.contains("Access-Control-Allow"), "{p}");
+        let page = req(&sh, &l, format!("GET /?t=wrong HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.1 403") && !page.contains(TOKEN));
+        let big = format!("POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\nContent-Length: 999999\r\n\r\n");
+        assert_eq!(req(&sh, &l, big), "", "oversize body: connection dropped");
+        let ok = req(&sh, &l, format!("GET /?t={TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert!(ok.contains("Referrer-Policy: no-referrer") && ok.contains("frame-ancestors 'none'"));
+        assert!(calls.lock().unwrap().is_empty());
     }
 }

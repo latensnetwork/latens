@@ -942,6 +942,23 @@ pub const MAX_TXS_PER_BLOCK: usize = 400;
 pub const MAX_FUTURE_DRIFT_SECS: u64 = 15;
 pub const MAX_GENESIS_ALLOCATIONS: usize = 10_000;
 
+/// See `Blockchain::validator_sig_check`.
+#[derive(Clone)]
+pub struct ValidatorSigCheck {
+    gid: Hash,
+    keys: Vec<VerifyingKey>,
+}
+
+impl ValidatorSigCheck {
+    pub fn signed(&self, h: &BlockHeader) -> bool {
+        let Ok(sig) = Signature::from_slice(&h.validator_signature) else {
+            return false;
+        };
+        let msg = h.signed_message(&self.gid);
+        self.keys.iter().any(|k| k.verify_strict(&msg, &sig).is_ok())
+    }
+}
+
 #[derive(Clone)]
 pub struct Validator {
     pub key: VerifyingKey,
@@ -1541,9 +1558,6 @@ impl Blockchain {
         if fork_height > tip_h {
             return Err(ReorgError::ForkPointUnknown);
         }
-        if fork_height < self.finalized_height() {
-            return Err(ReorgError::BeyondFinality { depth: tip_h - fork_height });
-        }
         let new_h = fork_height + branch.len() as u64;
         if new_h < tip_h || (new_h == tip_h && !self.wins_tie(&branch[branch.len() - 1].header)) {
             return Err(ReorgError::NotLonger);
@@ -1573,11 +1587,20 @@ impl Blockchain {
                 return Err(ReorgError::InvalidBlock { height: b.header.block_number, err: BlockError::BadSignature });
             }
         }
+        // Finality is checked only now: computing it verifies up to MAX_UNFINAL_BLOCKS
+        // signatures, which an unsigned junk branch must not be able to trigger.
+        if fork_height < self.finalized_height() {
+            return Err(ReorgError::BeyondFinality { depth: tip_h - fork_height });
+        }
         if fork_height == tip_h {
-            // Plain extension.
+            // Plain extension (all or nothing, like the rewind path).
+            let backup = (self.state.clone(), self.total_released, self.total_burned, self.snapshots.clone(), self.penalties.clone(), self.claims.clone());
             for b in branch {
-                self.apply_block(b, now)
-                    .map_err(|err| ReorgError::InvalidBlock { height: b.header.block_number, err })?;
+                if let Err(err) = self.apply_block(b, now) {
+                    self.blocks.truncate(tip_h as usize + 1);
+                    (self.state, self.total_released, self.total_burned, self.snapshots, self.penalties, self.claims) = backup;
+                    return Err(ReorgError::InvalidBlock { height: b.header.block_number, err });
+                }
             }
             return Ok(Vec::new());
         }
@@ -1717,8 +1740,15 @@ impl Blockchain {
         Ok(p)
     }
 
+    /// A small, lock-free copy of "is this header signed by one of our validators?", for
+    /// checking blocks as they arrive from a peer before keeping their bodies.
+    pub fn validator_sig_check(&self) -> ValidatorSigCheck {
+        ValidatorSigCheck { gid: self.spec.id(), keys: self.spec.validators.iter().map(|v| v.key).collect() }
+    }
+
     /// True if `h` carries a valid signature (for this chain) from any validator in the set.
     /// The scheduled proposer is tried first, so the honest case costs one check.
+
     fn signed_by_a_validator(&self, h: &BlockHeader, gid: &Hash) -> bool {
         let Ok(sig) = Signature::from_slice(&h.validator_signature) else {
             return false;
