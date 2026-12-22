@@ -1273,9 +1273,12 @@ impl Node {
             if !bucket.allow_cost(msg_cost(&msg)) || !self.clearnet_bouncer.lock().unwrap().check_request(from.ip()) {
                 return Ok(());
             }
-            let reply = if matches!(msg, Msg::GetBlocks { .. }) && !self.clearnet_serve_budget.lock().unwrap().allow() {
-                Msg::Blocks(Vec::new())
-            } else {
+            if matches!(msg, Msg::GetBlocks { .. }) && !self.clearnet_serve_budget.lock().unwrap().allow() {
+                // Out of serving budget: hang up rather than answer "no blocks", so the client
+                // tries another source instead of believing it is caught up.
+                return Ok(());
+            }
+            let reply = {
                 let st = self.lock_state();
                 match serve_sync(&st.chain, &msg, clearnet::SERVE_LAG) {
                     Some(r) => r,
@@ -1298,6 +1301,12 @@ impl Node {
             if !bucket.allow_cost(msg_cost(&msg)) {
                 return Ok(()); // over budget: hang up
             }
+            if matches!(msg, Msg::GetBlocks { .. } | Msg::GetBlocksMany { .. }) && !self.serve_budget.lock().unwrap().allow() {
+                // The node's block-serving budget is spent (one busy peer can use it up): hang up
+                // rather than answer "no blocks", so the asker moves on to another peer instead of
+                // believing it is caught up.
+                return Ok(());
+            }
             if let Some(reply) = self.handle_msg(msg, frame_len).await {
                 timeout(IO_TIMEOUT, write_msg(&mut stream, &reply))
                     .await
@@ -1318,9 +1327,7 @@ impl Node {
             // We only learn peers from replies to our own GetPeers (sync_task).
             Msg::Peers(_) => None,
             Msg::GetBlocks { .. } | Msg::GetBlocksMany { .. } => {
-                if !self.serve_budget.lock().unwrap().allow() {
-                    return Some(Msg::Blocks(Vec::new()));
-                }
+                // (the serving budget is checked in handle_conn, which hangs up when it is spent)
                 let st = self.lock_state();
                 serve_sync(&st.chain, &msg, 0)
             }

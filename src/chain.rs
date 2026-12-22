@@ -1394,8 +1394,9 @@ impl Blockchain {
     /// Test chains only: choose the activation height. Refused on mainnet, whose height is the
     /// constant MAINNET_HYBRID_MEMO_HEIGHT that every node must agree on.
     pub fn set_hybrid_memo_height(&mut self, height: u64) -> Result<(), &'static str> {
-        if self.spec.chain_id == MAINNET_CHAIN_ID {
-            return Err("mainnet's activation height is fixed in the code");
+        if self.spec.chain_id == MAINNET_CHAIN_ID || self.spec.chain_id == TESTNET_CHAIN_ID {
+            // Nodes of one public network must agree on the switch height, or they split.
+            return Err("this network's activation height is fixed in the code");
         }
         self.hybrid_memo_height = height;
         self.refresh_memo_len();

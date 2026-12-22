@@ -85,13 +85,16 @@ fn is_id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'
 }
 
-/// "trade-5" (1..=16 letters, digits, `.` `_` `-`) or exactly 32 hex characters.
+/// "trade-5" (1..=16 letters, digits, `.` `_` `-`, starting with a letter or digit so it can never
+/// look like a command-line flag) or exactly 32 hex characters.
 pub fn parse_payment_id(s: &str) -> Option<PaymentId> {
     let s = s.trim();
     let mut id = NO_PAYMENT_ID;
     if s.len() == 2 * PAYMENT_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         id.copy_from_slice(&hex::decode(s).ok()?);
-    } else if !s.is_empty() && s.len() <= PAYMENT_ID_LEN && s.bytes().all(is_id_char) && !RESERVED_IDS.contains(&s) {
+    } else if !s.is_empty() && s.len() <= PAYMENT_ID_LEN && s.bytes().all(is_id_char)
+        && s.as_bytes()[0].is_ascii_alphanumeric() && !RESERVED_IDS.contains(&s)
+    {
         id[..s.len()].copy_from_slice(s.as_bytes());
     } else {
         return None;
@@ -99,13 +102,19 @@ pub fn parse_payment_id(s: &str) -> Option<PaymentId> {
     (id != NO_PAYMENT_ID).then_some(id)
 }
 
-/// Text when the ID is plain text ("trade-5"), 32 hex characters otherwise, "" for none.
+/// Text when the ID is plain text ("trade-5") that parse_payment_id reads back as the same ID,
+/// 32 hex characters otherwise, "" for none.
 pub fn format_payment_id(id: &PaymentId) -> String {
     if *id == NO_PAYMENT_ID {
         return String::new();
     }
     let end = id.iter().position(|b| *b == 0).unwrap_or(PAYMENT_ID_LEN);
-    if end > 0 && id[end..].iter().all(|b| *b == 0) && id[..end].iter().all(|b| is_id_char(*b)) {
+    if end > 0
+        && id[end..].iter().all(|b| *b == 0)
+        && id[..end].iter().all(|b| is_id_char(*b))
+        && id[0].is_ascii_alphanumeric()
+        && !RESERVED_IDS.contains(&std::str::from_utf8(&id[..end]).unwrap_or(""))
+    {
         String::from_utf8_lossy(&id[..end]).into_owned()
     } else {
         hex::encode(id)
@@ -150,7 +159,11 @@ impl Address {
             return None;
         }
         let owner = fr_from_bytes(b[..32].try_into().ok()?)?;
-        Some(Self { owner, enc_pk: b[32..].try_into().ok()?, kem_pk: None })
+        let enc_pk: [u8; 32] = b[32..].try_into().ok()?;
+        if !enc_pk_ok(&enc_pk) {
+            return None;
+        }
+        Some(Self { owner, enc_pk, kem_pk: None })
     }
 
     /// The text people share: the long form when the address has an ML-KEM key, else the
@@ -176,6 +189,11 @@ impl Address {
         let Some(body) = s.strip_prefix(LONG_ADDRESS_PREFIX) else {
             return Self::from_hex(s);
         };
+        // 1,256 bytes are about 1,715 base58 characters; refuse anything far longer before the
+        // (quadratic) decode, so a pasted giant "address" can't hang the wallet.
+        if body.len() > LONG_ADDRESS_MAX_CHARS {
+            return None;
+        }
         let b = base58_decode(body)?;
         if b.len() != LONG_ADDRESS_BYTES + 4 {
             return None;
@@ -186,6 +204,9 @@ impl Address {
         }
         let owner = fr_from_bytes(payload[..32].try_into().ok()?)?;
         let enc_pk: [u8; 32] = payload[32..64].try_into().ok()?;
+        if !enc_pk_ok(&enc_pk) {
+            return None;
+        }
         let kem_pk: [u8; KEM_PK_LEN] = payload[64..].try_into().ok()?;
         if !kem_pk_is_valid(&kem_pk) {
             return None;
@@ -212,6 +233,14 @@ impl Address {
 pub const LONG_ADDRESS_PREFIX: &str = "ltnsq";
 /// owner tag + X25519 key + ML-KEM key.
 const LONG_ADDRESS_BYTES: usize = 32 + 32 + KEM_PK_LEN;
+/// Longest base58 body Address::parse will try to decode.
+const LONG_ADDRESS_MAX_CHARS: usize = 1800;
+
+/// False for the low-order X25519 points (all-zero shared secret): a memo to such a key could be
+/// read by anyone, and no real wallet has one. Checked when an address is read.
+pub fn enc_pk_ok(pk: &[u8; 32]) -> bool {
+    StaticSecret::from([0x42u8; 32]).diffie_hellman(&PublicKey::from(*pk)).was_contributory()
+}
 
 fn long_address_checksum(payload: &[u8]) -> [u8; 4] {
     let d = blake3::derive_key("latens long address checksum v1", payload);
@@ -385,8 +414,9 @@ fn memo_key_v2(
 /// The key is unique per ephemeral secret, so a fixed nonce is safe here.
 const ZERO_NONCE: [u8; 12] = [0u8; 12];
 
-/// Encrypts (value, blind, payment id) for `to` in `format`. None only if `to` carries an
-/// invalid ML-KEM key (addresses are checked when read, so this means a bug).
+/// Encrypts (value, blind, payment id) for `to` in `format`. None if `to` carries an invalid
+/// ML-KEM key or a low-order X25519 key (addresses are checked when read, so this means a bug
+/// or a hand-built address).
 pub fn encrypt_memo<R: RngCore + CryptoRng>(
     rng: &mut R,
     to: &Address,
@@ -401,6 +431,9 @@ pub fn encrypt_memo<R: RngCore + CryptoRng>(
     eb.zeroize();
     let epk = PublicKey::from(&esk).to_bytes();
     let shared = esk.diffie_hellman(&PublicKey::from(to.enc_pk));
+    if !shared.was_contributory() {
+        return None; // low-order key: the memo would be readable by anyone
+    }
 
     let mut out = Vec::with_capacity(format.memo_len());
     out.extend_from_slice(&epk);
@@ -989,4 +1022,50 @@ mod rt1_poc {
         assert!(!kem_pk_is_valid(&pk), "non-canonical ML-KEM key accepted");
     }
 
+}
+
+#[cfg(test)]
+mod low_findings_tests {
+    use super::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    fn rng() -> StdRng {
+        StdRng::from_seed([9u8; 32])
+    }
+
+    #[test]
+    fn flag_shaped_and_reserved_payment_ids() {
+        for bad in ["--json", "-x", ".hidden", "_a", "balance", "move-all"] {
+            assert!(parse_payment_id(bad).is_none(), "{bad} accepted");
+        }
+        assert!(parse_payment_id("trade-5").is_some());
+        // a 32-hex id that spells a reserved word is printed as hex, so it reads back the same
+        let id = parse_payment_id("62616c616e6365000000000000000000").unwrap();
+        let shown = format_payment_id(&id);
+        assert_eq!(shown, "62616c616e6365000000000000000000");
+        assert_eq!(parse_payment_id(&shown), Some(id));
+        let dash = parse_payment_id("2d2d6a736f6e00000000000000000000").unwrap(); // "--json"
+        assert_eq!(parse_payment_id(&format_payment_id(&dash)), Some(dash));
+    }
+
+    #[test]
+    fn low_order_x25519_keys_are_refused() {
+        let a = Keys::from_seed("low-order test").address();
+        let mut forged = a;
+        forged.enc_pk = [0u8; 32];
+        assert!(!enc_pk_ok(&forged.enc_pk) && enc_pk_ok(&a.enc_pk));
+        assert!(Address::from_hex(&forged.to_hex()).is_none(), "short form accepted");
+        assert!(Address::parse(&forged.to_text()).is_none(), "long form accepted");
+        let blind = Fr::from(5u64);
+        assert!(encrypt_memo(&mut rng(), &forged, 1, &blind, &NO_PAYMENT_ID, MemoFormat::Classic).is_none());
+        assert!(Address::parse(&a.to_text()).is_some());
+    }
+
+    #[test]
+    fn giant_long_address_is_refused_quickly() {
+        let t0 = std::time::Instant::now();
+        let s = format!("{LONG_ADDRESS_PREFIX}{}", "z".repeat(64 * 1024));
+        assert!(Address::parse(&s).is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+    }
 }

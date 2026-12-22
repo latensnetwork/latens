@@ -86,6 +86,15 @@ fn output_with_pass(mut c: Command, pass: Option<&str>) -> Option<std::process::
 fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
     let text = std::fs::read_to_string(key).unwrap_or_default();
     if crate::keystore::is_encrypted(&text) {
+        let mut backup = key.as_os_str().to_owned();
+        backup.push(".plain-backup");
+        let backup = std::path::PathBuf::from(backup);
+        if backup.exists() {
+            println!(
+                "\nWARNING: an UNPROTECTED copy of your wallet key is still here:\n  {}\nAnyone who copies it can spend your coins without your passphrase. Once you have checked that your\npassphrase opens the wallet (and your 24 words are written down), delete that file.\n",
+                backup.display()
+            );
+        }
         return match crate::keystore::prompt_existing(&text, &key.display().to_string()) {
             Ok(p) => Some(p),
             Err(e) => fail(&e),
