@@ -15,6 +15,11 @@
 use crate::chain::{fmt_ltns, parse_ltns, Blockchain, Hash};
 use crate::wallet::{format_payment_id, parse_payment_id, Address, PaymentId, Received};
 use crate::zk::{fr_from_bytes, fr_to_bytes, Fr, Note, N_OUT};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Key, Nonce,
+};
+use rand::RngCore;
 use std::io::Write;
 use std::path::Path;
 
@@ -77,7 +82,7 @@ pub fn parse_request(s: &str) -> Option<PayRequest> {
 // Sent records (what the sender needs to prove a payment later)
 // ------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SentRecord {
     pub tx_id: Hash,
     pub value: u64,
@@ -112,8 +117,50 @@ impl SentRecord {
     }
 }
 
-/// Appends one record (the file is private to the user: mode 0600 on Unix).
-pub fn append_sent(path: &Path, r: &SentRecord) -> std::io::Result<()> {
+/// A sealed sent record is "<tx id> s1:<sealed rest>": the tx id is public (it is on the chain)
+/// and stays readable for tools that only need it; the amount, recipient tag, blind and payment ID
+/// are sealed. Older plain lines are still read.
+const SEALED_PREFIX: &str = "s1:";
+
+/// Key that seals this wallet's sent records (derived from the spending key, so only the wallet
+/// that made the payments can read its own history, even from a copied disk or backup).
+pub fn sent_key(nk: &Fr) -> [u8; 32] {
+    blake3::derive_key("latens sent-records v1", &fr_to_bytes(nk))
+}
+
+fn seal_line(key: &[u8; 32], r: &SentRecord) -> String {
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut k = *key;
+    for (a, b) in k.iter_mut().zip(blake3::derive_key("latens sent-record tx", &r.tx_id)) {
+        *a ^= b; // bind each sealed line to its tx id
+    }
+    let ct = ChaCha20Poly1305::new(Key::from_slice(&k))
+        .encrypt(Nonce::from_slice(&nonce), r.to_line().as_bytes())
+        .expect("encryption cannot fail");
+    let mut b = nonce.to_vec();
+    b.extend_from_slice(&ct);
+    format!("{} {SEALED_PREFIX}{}", hex::encode(r.tx_id), hex::encode(b))
+}
+
+fn open_line(key: &[u8; 32], line: &str) -> Option<SentRecord> {
+    let mut it = line.split_whitespace();
+    let tx_id: Hash = hex::decode(it.next()?).ok()?.try_into().ok()?;
+    let b = hex::decode(it.next()?.strip_prefix(SEALED_PREFIX)?).ok()?;
+    if it.next().is_some() || b.len() < 12 + 16 {
+        return None;
+    }
+    let mut k = *key;
+    for (a, x) in k.iter_mut().zip(blake3::derive_key("latens sent-record tx", &tx_id)) {
+        *a ^= x;
+    }
+    let pt = ChaCha20Poly1305::new(Key::from_slice(&k)).decrypt(Nonce::from_slice(&b[..12]), &b[12..]).ok()?;
+    let r = SentRecord::from_line(std::str::from_utf8(&pt).ok()?)?;
+    (r.tx_id == tx_id).then_some(r)
+}
+
+/// Appends one record, sealed with `key` (the file is also private to the user: mode 0600 on Unix).
+pub fn append_sent(path: &Path, r: &SentRecord, key: &[u8; 32]) -> std::io::Result<()> {
     let mut o = std::fs::OpenOptions::new();
     o.create(true).append(true);
     #[cfg(unix)]
@@ -122,13 +169,21 @@ pub fn append_sent(path: &Path, r: &SentRecord) -> std::io::Result<()> {
         o.mode(0o600);
     }
     let mut f = o.open(path)?;
-    writeln!(f, "{}", r.to_line())
+    writeln!(f, "{}", seal_line(key, r))
 }
 
-/// Records are listed oldest first; unreadable lines are skipped.
-pub fn read_sent(path: &Path) -> Vec<SentRecord> {
+/// Records are listed oldest first; sealed lines are opened with `key`, plain lines from older
+/// versions are read as they are, and unreadable lines are skipped.
+pub fn read_sent(path: &Path, key: &[u8; 32]) -> Vec<SentRecord> {
     std::fs::read_to_string(path)
-        .map(|t| t.lines().filter_map(SentRecord::from_line).collect())
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| match l.contains(SEALED_PREFIX) {
+                    true => open_line(key, l),
+                    false => SentRecord::from_line(l),
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -256,5 +311,32 @@ impl PaymentProof {
             block_number: self.block_number,
             is_final: self.block_number <= chain.finalized_height(),
         })
+    }
+}
+
+#[cfg(test)]
+mod sent_tests {
+    use super::*;
+
+    #[test]
+    fn sent_records_are_sealed_but_old_plain_lines_still_read() {
+        let d = std::env::temp_dir().join(format!("latens-sent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("w.sent");
+        let key = sent_key(&Fr::from(7u64));
+        let old = SentRecord { tx_id: [1u8; 32], value: 5, owner: Fr::from(3u64), blind: Fr::from(4u64), payment_id: [0u8; 16] };
+        std::fs::write(&p, format!("{}\n", old.to_line())).unwrap();
+        let new = SentRecord { tx_id: [9u8; 32], value: 777_000_000, owner: Fr::from(11u64), blind: Fr::from(12u64), payment_id: [b'x'; 16] };
+        append_sent(&p, &new, &key).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let last = text.lines().last().unwrap();
+        assert!(last.starts_with(&hex::encode([9u8; 32])), "tx id stays readable");
+        assert!(!last.contains(&hex::encode(fr_to_bytes(&new.blind))) && !last.contains("777000000"), "secrets are sealed");
+        assert_eq!(read_sent(&p, &key), vec![old, new]);
+        assert_eq!(read_sent(&p, &sent_key(&Fr::from(8u64))), vec![old], "another wallet can't open it");
+        let swapped = last.replacen(&hex::encode([9u8; 32]), &hex::encode([8u8; 32]), 1);
+        assert!(open_line(&key, &swapped).is_none(), "a sealed line moved to another tx id is refused");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

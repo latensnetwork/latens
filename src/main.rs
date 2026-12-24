@@ -528,8 +528,11 @@ fn run_node(args: &[String]) {
         };
         let migrating = records.is_empty() && !saved.is_empty();
         let mut hashes: Vec<Hash> = Vec::with_capacity(saved.len());
+        // These blocks were fully checked when they were first accepted. Replay them without the
+        // "not too far in the future" rule, so a clock that is behind after a restart can't make
+        // the node delete valid blocks from its own log (every other check still runs).
         for b in &saved {
-            if chain.apply_block(b, net::now_secs()).is_err() {
+            if chain.apply_block(b, u64::MAX).is_err() {
                 eprintln!("[node] saved chain diverged at height {}; ignoring the rest", b.header.block_number);
                 break;
             }
@@ -740,11 +743,24 @@ fn run_wallet(args: &[String]) {
 
     // 3. Outbox: txs we sent that aren't mined yet.
     let mut outbox: Vec<ZKTransaction> = read_bincode(&outbox_path).unwrap_or_default();
+    let mut cancelled_at_switch = 0usize;
     outbox.retain(|tx| match chain.state.validate_tx_cheap(tx) {
         Ok(()) => true,
         Err(TxError::UnknownAnchor) => !online, // anchor expired once we're synced
-        Err(_) => false,                        // mined (nullifier spent) or invalid
+        Err(TxError::BadMemoLength) => {
+            // Made in the old memo format but not mined before the quantum-safe switch: it can
+            // never be mined now. Its coins are spendable again (they were never spent on chain).
+            cancelled_at_switch += 1;
+            false
+        }
+        Err(_) => false, // mined (nullifier spent) or invalid
     });
+    if cancelled_at_switch > 0 {
+        eprintln!(
+            "[wallet] {cancelled_at_switch} payment(s) you sent just before the quantum-safe switch were not mined in time and were cancelled. \
+             The coins are back in your balance. Please send again."
+        );
+    }
     if online {
         for tx in &outbox {
             let _ = rt.block_on(net::submit_tx(&transport, &peers, tx));
@@ -773,7 +789,7 @@ fn run_wallet(args: &[String]) {
             }
             "receipt" => {
                 let list = payments_for(&chain, &my_view, Some(my_nk), None);
-                let sent = receipt::read_sent(&key_path.with_extension("sent"));
+                let sent = receipt::read_sent(&key_path.with_extension("sent"), &receipt::sent_key(&my_nk));
                 make_receipts(&chain, &list, &sent, args);
             }
             _ => check_receipt(&chain, args),
@@ -818,7 +834,7 @@ fn run_wallet(args: &[String]) {
             .unwrap_or_else(|e| die(format!("{e:?}")));
         // Keep what is needed to prove this payment later (the amount and the blind we chose).
         let rec = receipt::SentRecord { tx_id: tx.id(), value: amount, owner: to.owner, blind: out_notes[0].blind, payment_id };
-        if let Err(e) = receipt::append_sent(&key_path.with_extension("sent"), &rec) {
+        if let Err(e) = receipt::append_sent(&key_path.with_extension("sent"), &rec, &receipt::sent_key(&my_nk)) {
             eprintln!("[wallet] warning: could not save the receipt record ({e}); you can still send, but not prove this payment later");
         }
         outbox.push(tx.clone());
@@ -855,7 +871,7 @@ fn run_wallet(args: &[String]) {
         println!("[wallet] moving {} LTNS in {} transaction(s), fee {} each", fmt_ltns(moved), txs.len(), fmt_ltns(fee));
         for (tx, amount, note) in &txs {
             let rec = receipt::SentRecord { tx_id: tx.id(), value: *amount, owner: to.owner, blind: note.blind, payment_id: wallet::NO_PAYMENT_ID };
-            let _ = receipt::append_sent(&key_path.with_extension("sent"), &rec);
+            let _ = receipt::append_sent(&key_path.with_extension("sent"), &rec, &receipt::sent_key(&my_nk));
             outbox.push(tx.clone());
         }
         write_bincode(&outbox_path, &outbox);

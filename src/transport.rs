@@ -50,6 +50,9 @@ pub const DEFAULT_TOR_SOCKS: &str = "127.0.0.1:9050";
 const I2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
 const YGG_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Once a tier has worked in this process its tunnels are up, so a peer that doesn't answer in this
+/// time is most likely down: give up sooner and try the next one.
+const WARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Consecutive failures before a tier is put on cooldown (moved behind healthy tiers).
 const TIER_FAILS_BEFORE_COOLDOWN: u32 = 3;
 const TIER_COOLDOWN_SECS: u64 = 60;
@@ -365,9 +368,13 @@ impl MultiTransport {
         res
     }
 
+    fn connect_limit(&self, t: Tier, cold: Duration) -> Duration {
+        if self.health(t).successes > 0 { WARM_CONNECT_TIMEOUT.min(cold) } else { cold }
+    }
+
     async fn connect_i2p(&self, host: &str, port: u16) -> io::Result<TcpStream> {
         let socks = self.cfg.i2p_socks.ok_or_else(|| invalid("i2p disabled"))?;
-        match timeout(I2P_CONNECT_TIMEOUT, Socks5Stream::connect(socks, (host, port))).await {
+        match timeout(self.connect_limit(Tier::I2p, I2P_CONNECT_TIMEOUT), Socks5Stream::connect(socks, (host, port))).await {
             Ok(Ok(s)) => Ok(s.into_inner()),
             Ok(Err(e)) => Err(io::Error::new(io::ErrorKind::Other, format!("i2p: {e}"))),
             Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "i2p connect timed out")),
@@ -408,7 +415,7 @@ impl MultiTransport {
         os_rng().fill_bytes(&mut tok);
         let user = hex::encode(tok);
         match timeout(
-            TOR_CONNECT_TIMEOUT,
+            self.connect_limit(Tier::Tor, TOR_CONNECT_TIMEOUT),
             Socks5Stream::connect_with_password(socks, (host, port), &user, "latens"),
         )
         .await

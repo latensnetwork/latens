@@ -479,7 +479,7 @@ footer { margin-top: 26px; }
   // send: review, then confirm
   // A reference is 1-16 letters, digits, . _ - (not a command word) or 32 hex characters.
   function refOk(s) {
-    return (/^[A-Za-z0-9._-]{1,16}$/.test(s) && !/^(balance|send|claim|received|receipt|verify-receipt)$/.test(s)) || /^[0-9a-fA-F]{32}$/.test(s);
+    return (/^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/.test(s) && !/^(balance|send|claim|received|receipt|verify-receipt|move-all)$/.test(s)) || /^[0-9a-fA-F]{32}$/.test(s);
   }
   var AMT = /^(\d+\.?\d{0,9}|\.\d{1,9})$/;
   // Pasting an invoice (latens:ADDRESS?amount=5&id=trade-5) into "Send to" fills in the form.
@@ -501,7 +501,7 @@ footer { margin-top: 26px; }
     if (!/^[0-9a-fA-F]{128}$/.test(v.to)) return bad("That address is not valid. It should be 128 letters and numbers.");
     if (!/^(\d+\.?\d{0,9}|\.\d{1,9})$/.test(v.amount) || /^[0.]*$/.test(v.amount)) return bad("Enter an amount greater than zero, like 5 or 0.25.");
     if (!/^(\d+\.?\d{0,9}|\.\d{1,9})$/.test(v.fee)) return bad("Enter a fee like 0.001.");
-    if (v.ref && !refOk(v.ref)) return bad("The reference can have 1 to 16 letters, numbers, dots, dashes or underscores, like trade-5.");
+    if (v.ref && !refOk(v.ref)) return bad("The reference can have 1 to 16 letters, numbers, dots, dashes or underscores, starting with a letter or number, like trade-5.");
     $("result").hidden = true;
     S.sendCache = v;
     $("confirm-text").textContent = "Send " + v.amount + " LTNS to " + short(v.to) + (v.ref ? " (reference " + v.ref + ")" : "") + ". Fee: " + v.fee + " LTNS. This cannot be undone.";
@@ -531,7 +531,7 @@ footer { margin-top: 26px; }
     $("inv-msg").hidden = true;
     if (!S.address) return note("inv-msg", false, "Your address has not loaded yet. Try again in a moment.");
     if (amt && (!AMT.test(amt) || /^[0.]*$/.test(amt))) return note("inv-msg", false, "Enter an amount greater than zero, like 5 or 0.25, or leave it blank.");
-    if (id && !refOk(id)) return note("inv-msg", false, "The reference can have 1 to 16 letters, numbers, dots, dashes or underscores, like trade-5.");
+    if (id && !refOk(id)) return note("inv-msg", false, "The reference can have 1 to 16 letters, numbers, dots, dashes or underscores, starting with a letter or number, like trade-5.");
     if (!id) id = randomRef();
     $("inv-id").value = id;
     $("inv-out").value = "latens:" + S.address + "?" + (amt ? "amount=" + amt + "&" : "") + "id=" + id;

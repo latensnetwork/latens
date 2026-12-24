@@ -1,6 +1,6 @@
 [package]
 name = "latens"
-version = "0.9.10"
+version = "0.9.11"
 edition = "2021"
 authors = ["Latens Network LLC"]
 license = "MIT OR Apache-2.0"

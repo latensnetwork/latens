@@ -45,13 +45,16 @@ fn is_id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'
 }
 
-/// "trade-5" (1..=16 letters, digits, `.` `_` `-`) or exactly 32 hex characters.
+/// "trade-5" (1..=16 letters, digits, `.` `_` `-`, starting with a letter or digit so it can never
+/// look like a command-line flag) or exactly 32 hex characters.
 pub fn parse_payment_id(s: &str) -> Option<PaymentId> {
     let s = s.trim();
     let mut id = NO_PAYMENT_ID;
     if s.len() == 2 * PAYMENT_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         id.copy_from_slice(&hex::decode(s).ok()?);
-    } else if !s.is_empty() && s.len() <= PAYMENT_ID_LEN && s.bytes().all(is_id_char) && !RESERVED_IDS.contains(&s) {
+    } else if !s.is_empty() && s.len() <= PAYMENT_ID_LEN && s.bytes().all(is_id_char)
+        && s.as_bytes()[0].is_ascii_alphanumeric() && !RESERVED_IDS.contains(&s)
+    {
         id[..s.len()].copy_from_slice(s.as_bytes());
     } else {
         return None;
@@ -59,13 +62,19 @@ pub fn parse_payment_id(s: &str) -> Option<PaymentId> {
     (id != NO_PAYMENT_ID).then_some(id)
 }
 
-/// Text when the ID is plain text ("trade-5"), 32 hex characters otherwise, "" for none.
+/// Text when the ID is plain text ("trade-5") that parse_payment_id reads back as the same ID,
+/// 32 hex characters otherwise, "" for none.
 pub fn format_payment_id(id: &PaymentId) -> String {
     if *id == NO_PAYMENT_ID {
         return String::new();
     }
     let end = id.iter().position(|b| *b == 0).unwrap_or(PAYMENT_ID_LEN);
-    if end > 0 && id[end..].iter().all(|b| *b == 0) && id[..end].iter().all(|b| is_id_char(*b)) {
+    if end > 0
+        && id[end..].iter().all(|b| *b == 0)
+        && id[..end].iter().all(|b| is_id_char(*b))
+        && id[0].is_ascii_alphanumeric()
+        && !RESERVED_IDS.contains(&std::str::from_utf8(&id[..end]).unwrap_or(""))
+    {
         String::from_utf8_lossy(&id[..end]).into_owned()
     } else {
         hex::encode(id)
@@ -96,8 +105,18 @@ impl Address {
             return None;
         }
         let owner = fr_from_bytes(b[..32].try_into().ok()?)?;
-        Some(Self { owner, enc_pk: b[32..].try_into().ok()? })
+        let enc_pk: [u8; 32] = b[32..].try_into().ok()?;
+        if !enc_pk_ok(&enc_pk) {
+            return None;
+        }
+        Some(Self { owner, enc_pk })
     }
+}
+
+/// False for the low-order X25519 points (all-zero shared secret): a memo to such a key could be
+/// read by anyone, and no real wallet has one. Checked when an address is read.
+pub fn enc_pk_ok(pk: &[u8; 32]) -> bool {
+    StaticSecret::from([0x42u8; 32]).diffie_hellman(&PublicKey::from(*pk)).was_contributory()
 }
 
 fn memo_key(shared: &[u8; 32], epk: &[u8; 32], recipient_pk: &[u8; 32]) -> [u8; 32] {
@@ -514,5 +533,34 @@ impl Wallet {
             return Err(WalletError::InsufficientFunds);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod low_findings_tests {
+    use super::*;
+
+    #[test]
+    fn flag_shaped_and_reserved_payment_ids() {
+        for bad in ["--json", "-x", ".hidden", "_a", "balance", "move-all"] {
+            assert!(parse_payment_id(bad).is_none(), "{bad} accepted");
+        }
+        assert!(parse_payment_id("trade-5").is_some());
+        // a 32-hex id that spells a reserved word is printed as hex, so it reads back the same
+        for h in ["62616c616e6365000000000000000000", "2d2d6a736f6e00000000000000000000"] {
+            let id = parse_payment_id(h).unwrap();
+            assert_eq!(format_payment_id(&id), h);
+            assert_eq!(parse_payment_id(&format_payment_id(&id)), Some(id));
+        }
+    }
+
+    #[test]
+    fn low_order_x25519_addresses_are_refused() {
+        let a = Keys::from_seed("low-order test").address();
+        let mut forged = a;
+        forged.enc_pk = [0u8; 32];
+        assert!(!enc_pk_ok(&forged.enc_pk) && enc_pk_ok(&a.enc_pk));
+        assert!(Address::from_hex(&forged.to_hex()).is_none());
+        assert!(Address::from_hex(&a.to_hex()).is_some());
     }
 }

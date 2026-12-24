@@ -47,13 +47,13 @@ use crate::chain::{
 };
 use crate::clearnet::{self, ClearnetConfig, ClearnetSync};
 use crate::relay::{RelayInsert, RelayStore};
-use crate::transport::{is_yggdrasil_ip, MultiTransport, TransportConfig};
+use crate::transport::{is_yggdrasil_ip, MultiTransport, PeerAddr, Tier, TransportConfig};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use bincode::Options;
 use ed25519_dalek::SigningKey;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::{sleep, timeout};
 
 // ------------------------------------------------------------
@@ -110,6 +110,15 @@ pub const HYBRID_MIN_GAP: u64 = 8;
 const HYBRID_WINDOW: usize = 64;
 /// Overlay peers asked for their tip each sync round.
 const TIP_QUORUM: usize = 3;
+/// Once one peer has told us its tip, the others get this much longer to answer.
+const TIP_GRACE: Duration = Duration::from_secs(8);
+/// Validators keep a connection open to each peer they gossip to (see `link_task`): a new I2P or
+/// Tor connection costs seconds for every block. Checked this often while idle; the other side
+/// hangs up after IO_TIMEOUT (30 s) without a message.
+const LINK_PING: Duration = Duration::from_secs(15);
+const LINK_REPLY: Duration = Duration::from_secs(20);
+/// At most this many open links; further peers get one connection per message, as before.
+const MAX_LINKS: usize = 16;
 
 // ------------------------------------------------------------
 // Messages and framing
@@ -410,6 +419,23 @@ async fn exchange(stream: &mut TcpStream, msg: &Msg) -> io::Result<Msg> {
     Ok(reply)
 }
 
+/// Sends `msg` (if any) and GetTip, and waits for the Tip: proof that the other side is there and
+/// has read everything before it. Old versions answer GetTip too (since v0.9.2).
+async fn deliver(stream: &mut TcpStream, msg: Option<&Msg>) -> io::Result<()> {
+    timeout(LINK_REPLY, async {
+        if let Some(m) = msg {
+            write_msg(stream, m).await?;
+        }
+        write_msg(stream, &Msg::GetTip).await?;
+        match read_msg(stream).await? {
+            (Msg::Tip { .. }, _) => Ok(()),
+            _ => Err(invalid("unexpected reply on a link")),
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer on the link"))?
+}
+
 impl Session {
     pub async fn request(&mut self, msg: &Msg) -> io::Result<Msg> {
         let mut retried = false;
@@ -526,18 +552,47 @@ pub struct PeerTip {
 
 /// Asks up to `n` overlay peers (tier order) for their tip.
 pub async fn overlay_tips(t: &Transport, peers: &[String], n: usize) -> Vec<PeerTip> {
-    let mut out = Vec::new();
-    for peer in t.order_peers(peers).into_iter().take(n * 2) {
-        if out.len() >= n {
-            break;
-        }
-        if let Ok(mut s) = t.session(&peer).await {
-            if let Ok((height, hash)) = s.get_tip().await {
-                out.push(PeerTip { peer, height, hash });
+    overlay_sessions(t, peers, n).await.into_iter().map(|(tip, _)| tip).collect()
+}
+
+/// Same, and keeps the connections, so the caller can go on with them instead of opening new
+/// ones. All `n` are asked at once (a peer that can't be reached is replaced by the next one), so
+/// one slow or dead peer no longer holds up the rest.
+pub async fn overlay_sessions(t: &Transport, peers: &[String], n: usize) -> Vec<(PeerTip, Session)> {
+    let mut rest = t.order_peers(peers).into_iter().take(n * 2);
+    let mut asking = tokio::task::JoinSet::new();
+    let ask = |t: Transport, peer: String| async move {
+        let mut s = t.session(&peer).await.ok()?;
+        let (height, hash) = s.get_tip().await.ok()?;
+        Some((PeerTip { peer, height, hash }, s))
+    };
+    for peer in rest.by_ref().take(n) {
+        asking.spawn(ask(t.clone(), peer));
+    }
+    let mut out: Vec<(PeerTip, Session)> = Vec::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    while out.len() < n {
+        let next = match deadline {
+            None => asking.join_next().await,
+            Some(d) => match tokio::time::timeout_at(d, asking.join_next()).await {
+                Ok(r) => r,
+                Err(_) => break, // the slow ones have had their time
+            },
+        };
+        match next {
+            None => break,
+            Some(Ok(Some(found))) => {
+                out.push(found);
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + TIP_GRACE);
+            }
+            Some(_) => {
+                if let Some(peer) = rest.next() {
+                    asking.spawn(ask(t.clone(), peer));
+                }
             }
         }
     }
-    out
+    out // dropping `asking` stops the rest
 }
 
 /// An overlay-vouched download plan for the clearnet lane: blocks `from_height ..` must
@@ -748,7 +803,8 @@ pub async fn sync_chain_hybrid(
     chain: &mut Blockchain,
 ) -> io::Result<usize> {
     let mut added = 0usize;
-    let tips = overlay_tips(t, peers, TIP_QUORUM).await;
+    let (tips, open): (Vec<PeerTip>, Vec<Session>) = overlay_sessions(t, peers, TIP_QUORUM).await.into_iter().unzip();
+    let mut open: HashMap<String, Session> = open.into_iter().map(|s| (s.peer.clone(), s)).collect();
     if let Some(cn) = clearnet.filter(|c| c.has_peers()) {
         'clearnet: loop {
             if added >= MAX_WALLET_SYNC_BLOCKS {
@@ -812,12 +868,15 @@ pub async fn sync_chain_hybrid(
                 continue;
             }
         }
-        let mut s = match t.session(peer).await {
-            Ok(s) => s,
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
+        let mut s = match open.remove(peer) {
+            Some(s) => s, // still connected from asking for its tip (reconnects by itself if not)
+            None => match t.session(peer).await {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            },
         };
         loop {
             if added >= MAX_WALLET_SYNC_BLOCKS {
@@ -950,6 +1009,8 @@ struct NodeState {
     peers: Vec<String>,
     seen_stem: SeenSet,
     seen_fluff: SeenSet,
+    /// Checked txs we passed on in the stem phase. One that comes back has gone round in a circle.
+    stemmed: SeenSet,
     stem_peer: Option<(String, Instant)>,
     relay: RelayStore,
     was_offline: bool,
@@ -977,6 +1038,8 @@ pub struct Node {
     clearnet_bouncer: Mutex<NetworkBouncer>,
     /// Wakes the sync task early (e.g. a gossiped block didn't attach: we're behind or forked).
     sync_now: Notify,
+    /// Open connections to gossip peers (validators only), one task each.
+    links: Mutex<HashMap<String, mpsc::Sender<Msg>>>,
 }
 
 impl Node {
@@ -1011,6 +1074,7 @@ impl Node {
                 peers,
                 seen_stem: SeenSet::new(20_000),
                 seen_fluff: SeenSet::new(20_000),
+                stemmed: SeenSet::new(20_000),
                 stem_peer: None,
                 relay: RelayStore::new(),
                 was_offline: false,
@@ -1029,6 +1093,7 @@ impl Node {
                 salt
             })),
             sync_now: Notify::new(),
+            links: Mutex::new(HashMap::new()),
             cfg,
         })
     }
@@ -1252,9 +1317,12 @@ impl Node {
             if !bucket.allow_cost(msg_cost(&msg)) || !self.clearnet_bouncer.lock().unwrap().check_request(from.ip()) {
                 return Ok(());
             }
-            let reply = if matches!(msg, Msg::GetBlocks { .. }) && !self.clearnet_serve_budget.lock().unwrap().allow() {
-                Msg::Blocks(Vec::new())
-            } else {
+            if matches!(msg, Msg::GetBlocks { .. }) && !self.clearnet_serve_budget.lock().unwrap().allow() {
+                // Out of serving budget: hang up rather than answer "no blocks", so the client
+                // tries another source instead of believing it is caught up.
+                return Ok(());
+            }
+            let reply = {
                 let st = self.lock_state();
                 match serve_sync(&st.chain, &msg, clearnet::SERVE_LAG) {
                     Some(r) => r,
@@ -1277,6 +1345,12 @@ impl Node {
             if !bucket.allow_cost(msg_cost(&msg)) {
                 return Ok(()); // over budget: hang up
             }
+            if matches!(msg, Msg::GetBlocks { .. } | Msg::GetBlocksMany { .. }) && !self.serve_budget.lock().unwrap().allow() {
+                // The node's block-serving budget is spent (one busy peer can use it up): hang up
+                // rather than answer "no blocks", so the asker moves on to another peer instead of
+                // believing it is caught up.
+                return Ok(());
+            }
             if let Some(reply) = self.handle_msg(msg, frame_len).await {
                 timeout(IO_TIMEOUT, write_msg(&mut stream, &reply))
                     .await
@@ -1297,9 +1371,7 @@ impl Node {
             // We only learn peers from replies to our own GetPeers (sync_task).
             Msg::Peers(_) => None,
             Msg::GetBlocks { .. } | Msg::GetBlocksMany { .. } => {
-                if !self.serve_budget.lock().unwrap().allow() {
-                    return Some(Msg::Blocks(Vec::new()));
-                }
+                // (the serving budget is checked in handle_conn, which hangs up when it is spent)
                 let st = self.lock_state();
                 serve_sync(&st.chain, &msg, 0)
             }
@@ -1372,8 +1444,22 @@ impl Node {
         // Marked seen while it is checked (so copies arriving meanwhile aren't verified twice),
         // but forgotten again if the check fails: a valid tx we couldn't check yet (we were a
         // block behind, or every verifier slot was busy) must not be ignored for good.
-        if !self.lock_state().seen_stem.insert(id) {
-            return;
+        let looped = {
+            let mut st = self.lock_state();
+            if st.seen_stem.insert(id) {
+                None
+            } else {
+                Some(st.stemmed.contains(&id) && !st.seen_fluff.contains(&id))
+            }
+        };
+        match looped {
+            None => {}
+            // We already checked it and passed it on (the id covers the whole tx, proof included),
+            // and it came back: the stem has gone round in a circle, which on a small network is
+            // the usual case. Announce it now. Dropping it here (before v0.9.11) left the payment
+            // waiting for a 30-60 s embargo timer.
+            Some(true) => return self.fluff(tx),
+            Some(false) => return,
         }
         if !self.verify_tx(&tx, false).await {
             self.lock_state().seen_stem.forget(&id);
@@ -1394,6 +1480,7 @@ impl Node {
         match decision {
             None => {}
             Some((StemAction::Forward, Some(peer))) => {
+                self.lock_state().stemmed.insert(id);
                 self.send_to(peer, Msg::Stem { tx: tx.clone(), hops: hops.saturating_add(1) });
                 self.clone().embargo(tx);
             }
@@ -1863,14 +1950,78 @@ impl Node {
         }
     }
 
-    /// Fire-and-forget send (fresh connection, fresh Tor circuit for .onion), after a random delay.
+    /// Fire-and-forget send. Validators use the peer's open link when that gives nothing away:
+    /// blocks (their maker is public anyway) on every tier, and txs over I2P and Yggdrasil, where the
+    /// peer can already tell that two connections come from the same node. Everything else gets a
+    /// fresh connection (a fresh Tor circuit for .onion). Txs always wait a random moment first.
     fn send_to(self: &Arc<Self>, peer: String, msg: Msg) {
+        let is_block = matches!(msg, Msg::Block(_));
+        let linkable = PeerAddr::parse(&peer).is_some_and(|a| a.tier() != Tier::Tor);
+        let use_link = self.signer.is_some() && (is_block || (linkable && matches!(msg, Msg::Tx(_) | Msg::Stem { .. })));
         let node = self.clone();
         tokio::spawn(async move {
-            let jitter = os_rng().gen_range(0..=MAX_JITTER_MS);
-            sleep(Duration::from_millis(jitter)).await;
+            if !(use_link && is_block) {
+                let jitter = os_rng().gen_range(0..=MAX_JITTER_MS);
+                sleep(Duration::from_millis(jitter)).await;
+            }
+            let msg = match use_link.then(|| node.link(&peer)).flatten() {
+                Some(l) => match l.try_send(msg) {
+                    Ok(()) => return,
+                    Err(e) => e.into_inner(), // link busy (reconnecting): send it on its own
+                },
+                None => msg,
+            };
             let _ = node.transport.send_once(&peer, &msg).await;
         });
+    }
+
+    /// The open link to `peer`, started if there is room for one more.
+    fn link(self: &Arc<Self>, peer: &str) -> Option<mpsc::Sender<Msg>> {
+        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = links.get(peer) {
+            return Some(l.clone());
+        }
+        if links.len() >= MAX_LINKS {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(2);
+        links.insert(peer.to_string(), tx.clone());
+        tokio::spawn(self.clone().link_task(peer.to_string(), rx));
+        Some(tx)
+    }
+
+    /// Keeps one connection to `peer` open and sends on it. Every message is followed by GetTip:
+    /// the answer proves the peer got it (writing to a dead I2P/Tor stream "succeeds"). No answer:
+    /// once more on a new connection. A dropped connection is reopened in the quiet time between
+    /// blocks, not when the next block has to go out.
+    async fn link_task(self: Arc<Self>, peer: String, mut rx: mpsc::Receiver<Msg>) {
+        let mut stream: Option<TcpStream> = None;
+        loop {
+            match timeout(LINK_PING, rx.recv()).await {
+                Ok(None) => return,
+                Ok(Some(msg)) => {
+                    let sent = match stream.as_mut() {
+                        Some(s) => deliver(s, Some(&msg)).await.is_ok(),
+                        None => false,
+                    };
+                    if !sent {
+                        stream = match self.transport.connect(&peer).await {
+                            Ok(mut s) => deliver(&mut s, Some(&msg)).await.is_ok().then_some(s),
+                            Err(_) => None,
+                        };
+                    }
+                }
+                Err(_) => {
+                    let alive = match stream.as_mut() {
+                        Some(s) => deliver(s, None).await.is_ok(),
+                        None => false,
+                    };
+                    if !alive {
+                        stream = self.transport.connect(&peer).await.ok();
+                    }
+                }
+            }
+        }
     }
 
     // ---- offline store-and-forward ----
@@ -2304,4 +2455,28 @@ mod rt2_poc_net {
         assert_eq!(ok.lock_state().mempool.len(), 1);
     }
 
+    /// A stem tx that comes back to a node that already passed it on is announced at once (it used
+    /// to be dropped, leaving the payment to a 30-60 s embargo timer).
+    #[tokio::test]
+    async fn stem_loop_is_announced_at_once() {
+        let k = keys();
+        let c = chain(&k);
+        let tx = tx_on(&c, 0);
+        let mut passed_on = 0;
+        for _ in 0..20 {
+            let n = node(chain(&k));
+            n.lock_state().stem_peer = Some((format!("{}.onion:9735", "a".repeat(56)), Instant::now()));
+            n.on_stem(tx.clone(), 0).await;
+            if n.lock_state().mempool.len() == 1 {
+                continue; // the 10% case: announced straight away
+            }
+            passed_on += 1;
+            assert!(n.lock_state().stemmed.contains(&tx.id()));
+            n.on_stem(tx.clone(), 3).await;
+            assert_eq!(n.lock_state().mempool.len(), 1, "looped tx must enter the mempool now");
+            n.on_stem(tx.clone(), 5).await; // later copies change nothing
+            assert_eq!(n.lock_state().mempool.len(), 1);
+        }
+        assert!(passed_on > 0);
+    }
 }
