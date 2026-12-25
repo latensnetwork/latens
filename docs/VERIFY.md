@@ -51,16 +51,11 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 Windows (compare the printed hash with the line for your zip):
 
 ```
-certutil -hashfile Latens-v0.9.6-windows-x64.zip SHA256
+certutil -hashfile Latens-vX.Y.Z-windows-x64.zip SHA256
 ```
 
-v0.9.6 hashes:
-
-```
-20eb262541a9fc5dbde9db25809c3399de182d4d80176a461c7f09b626f2dacf  Latens-v0.9.6-macos.zip
-198d8a96eb1f40a8bcc8b87d17799095c7aefaaab93ad0d4e6d164f11fa7085c  Latens-v0.9.6-windows-x64.zip
-05ba4f579fc5e33306c5242a3eb9385cb35c18805dce6e7b1fc36f7588ce2cbc  Latens-v0.9.6-linux-x64.zip
-```
+Compare the result with the line for your file in the signed `SHA256SUMS.txt` of the same release
+(https://github.com/latensnetwork/latens/releases). Every release has its own list.
 
 ## 4. Build it yourself
 

@@ -34,7 +34,7 @@ Linux i2pd comes from `packaging/build_i2pd_linux_static.sh`).
 ## Your wallet is yours alone (keys and passphrase)
 - Your wallet is created on YOUR computer. Nobody else ever sees your key or passphrase, including the Latens team.
 - Protect the key file with a passphrase: `latens quickstart` offers it on first run, or run `latens wallet-encrypt --key FILE` any time.
-- There is NO recovery. If you lose the key file or the passphrase, the coins are gone. Write the passphrase on paper and keep it offline, with a second copy somewhere other than this computer.
+- Only you can recover it. Wallets created in the wallet app since v0.9.8 have a 24-word recovery phrase that rebuilds them on any computer: write it on paper and keep it offline. Older wallets have no phrase and need a backup of `latens-data/my.wallet` (and its passphrase, if you set one). Without the phrase or a backup the coins are gone, and nobody can restore them.
 - The tool keeps your plain, unprotected original as `FILE.plain-backup`. After you have tested the passphrase, delete that file yourself.
 - A passphrase does not protect you from malware on your computer while the wallet is unlocked.
 
