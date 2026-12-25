@@ -38,6 +38,16 @@ Linux i2pd comes from `packaging/build_i2pd_linux_static.sh`).
 - The tool keeps your plain, unprotected original as `FILE.plain-backup`. After you have tested the passphrase, delete that file yourself.
 - A passphrase does not protect you from malware on your computer while the wallet is unlocked.
 
+## Updating (from v0.9.11 on)
+
+The wallet app tells you when a new version is out and updates with one click. It asks the nodes it already
+syncs with (over I2P/Tor, no website), accepts only a program signed with the Latens release key
+(`docs/release-signing/`) for this network and newer than the running one, and changes nothing until you press
+Update. Only the program file is replaced; `latens-data/` is not touched and the old program is kept as
+`latens.old`. A node can at most hide an update from you. To stop the automatic check, create an empty file
+`latens-data/no-update-check`. How it works: `src/update.rs`. Versions before v0.9.11 must be replaced by hand
+once: unzip the new version and copy your `latens-data` folder into it.
+
 ## Build, run, test
 
 ```bash
