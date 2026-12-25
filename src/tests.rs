@@ -1159,6 +1159,7 @@ mod hybrid_e2e {
         let listen = free_port();
         let clearnet_addr = free_port();
         let cfg = NodeConfig {
+            updates_dir: None,
             transport: TransportConfig { i2p_socks: None, yggdrasil: false, tor_socks: None, ..TransportConfig::default() },
             listen,
             listen_yggdrasil: None,

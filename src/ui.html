@@ -68,6 +68,11 @@ header { display: flex; align-items: baseline; justify-content: space-between; g
 .status { margin-top: 10px; font-size: 14px; color: var(--ink-soft); min-height: 21px; }
 .testnet { margin-top: 18px; padding: 8px 12px; border-left: 3px solid var(--amber); background: var(--pane); font-size: 14px; color: var(--ink-soft); }
 
+.update { margin-top: 18px; padding: 16px 18px; background: var(--pane); border: 1px solid var(--slate); border-radius: 14px; }
+.update.must { border-color: var(--danger); }
+.update p + p { margin-top: 4px; }
+.update progress { width: 100%; margin-top: 12px; accent-color: var(--slate); }
+.update .btn[hidden] { display: none; }
 .balance { margin-top: 22px; padding: 22px 22px 18px; background: var(--pane); border: 1px solid var(--line); border-radius: 14px; }
 .veil {
   display: flex; align-items: baseline; gap: 10px; width: 100%;
@@ -131,6 +136,14 @@ footer { margin-top: 26px; }
   </header>
   <p class="status" id="status" role="status"></p>
   <p class="testnet" role="note">Mainnet Beta (unaudited). Payments are final. Only use what you can afford to lose.</p>
+
+  <section class="update" id="upd" aria-label="Wallet update" hidden>
+    <p id="upd-head"><b id="upd-title"></b></p>
+    <p id="upd-text"></p>
+    <progress id="upd-bar" max="100" value="0" aria-label="Download progress" hidden></progress>
+    <div class="row"><button class="btn primary" id="upd-go" type="button">Update</button></div>
+    <p class="help" id="upd-note"></p>
+  </section>
 
   <section class="balance" aria-labelledby="bal-h">
     <h2 id="bal-h">Your balance</h2>
@@ -235,7 +248,7 @@ footer { margin-top: 26px; }
   </section>
 
   <section class="panel" id="p-get" role="tabpanel" aria-labelledby="t-get" hidden>
-    <p class="note"><b>Back up your wallet file before you put money in it.</b> Copy <code>my.wallet</code> to a USB stick and keep it somewhere safe. There is no recovery phrase, and nobody can restore a lost wallet for you.</p>
+    <p class="note"><b>Back up your wallet file before you put money in it.</b> Copy <code>my.wallet</code> to a USB stick and keep it somewhere safe. If your wallet has a 24-word recovery phrase, keep it written on paper too. Wallets made before v0.9.8 have no phrase. Nobody can restore a lost wallet for you.</p>
     <h3>Claim free LTNS</h3>
     <p class="note">The first 10,000 wallets can claim 5 free LTNS. Press the button: the app gets a claim code from the Latens website, solves a small anti-bot puzzle (about half a minute), and claims for you. The 5 LTNS unlock over 4 weeks.</p>
     <div class="row" style="margin-top:0"><button class="btn primary" id="cl-auto" type="button">Get my free LTNS</button></div>
@@ -272,7 +285,10 @@ footer { margin-top: 26px; }
     <summary>Technical details</summary>
     <pre id="log">Nothing yet.</pre>
   </details>
-  <footer><button class="link" id="quit" type="button">Quit Latens</button></footer>
+  <footer>
+    <button class="link" id="quit" type="button">Quit Latens</button>
+    <p class="help" style="margin-top:14px"><span id="ver"></span> <button class="link" id="upd-check" type="button" style="font-size:13px" hidden>Check for updates</button> <span id="upd-msg" role="status"></span></p>
+  </footer>
 </main>
 
 <script>
@@ -370,6 +386,54 @@ footer { margin-top: 26px; }
     }
   }
 
+  // Updates: the program finds them on the nodes it already uses (over I2P / Tor) and checks the
+  // Latens signature. Nothing is downloaded until Update is pressed.
+  function renderUpdate(u, ver) {
+    $("ver").textContent = ver ? "Latens v" + ver + "." : "";
+    $("upd-check").hidden = !u;
+    if (!u) return;
+    var o = u.offer, step = u.step, go = $("upd-go"), bar = $("upd-bar");
+    $("upd-check").disabled = step !== "";
+    $("upd-msg").textContent = step === "checking" ? "Checking…" : (o ? "" : u.message);
+    $("upd").hidden = !o;
+    if (!o) return;
+    var h = S.balance ? S.balance.height : 0, must = o.min_height > 0, late = must && h >= o.min_height;
+    $("upd").className = "update" + (must ? " must" : "");
+    $("upd-title").textContent = step === "ready" ? "Latens v" + o.version + " is ready"
+      : late ? "Update needed: this version no longer works"
+      : must ? "Update to v" + o.version + " before block " + group(String(o.min_height))
+      : "Latens v" + o.version + " is available";
+    var text = o.notes;
+    if (must && !late) {
+      var mins = Math.max(0, o.min_height - h) / 2;
+      text += (text ? " " : "") + "Older versions stop working at that block" + (h ? " (in about " + (mins > 2880 ? Math.round(mins / 1440) + " days" : mins > 120 ? Math.round(mins / 60) + " hours" : Math.ceil(mins) + " minutes") + ")" : "") + ".";
+    }
+    if (step === "ready") text = "Latens will close and open again by itself, in a new tab. If you use a passphrase, type it in the Latens window.";
+    if (o.full) text += (text ? " " : "") + "Download it from latensnetwork.com, then copy your latens-data folder into the new Latens folder.";
+    if (u.failed && u.message) text = u.message;
+    $("upd-text").textContent = text;
+    var pct = o.size ? Math.min(100, Math.floor(100 * u.have / o.size)) : 0;
+    bar.hidden = step !== "downloading"; bar.value = pct;
+    go.hidden = o.full;
+    go.disabled = step === "downloading" || step === "checking";
+    go.textContent = step === "downloading" ? "Downloading… " + pct + "%" : step === "ready" ? "Restart now" : u.failed ? "Try again" : "Update";
+    $("upd-note").textContent = step === "downloading" ? "This can take several minutes over the private networks. You can keep using the wallet."
+      : o.full ? "" : "Your keys and coins are not touched. The file is checked against the Latens signature before it is used.";
+  }
+  $("upd-check").addEventListener("click", function () { api("POST", "/api/update/check").then(poll); });
+  $("upd-go").addEventListener("click", function () {
+    var ready = this.textContent === "Restart now";
+    this.disabled = true;
+    api("POST", ready ? "/api/update/restart" : "/api/update/get").then(function (j) {
+      if (j._status !== 200) { $("upd-note").textContent = j.error || "Try again in a moment."; $("upd-go").disabled = false; return; }
+      if (!ready) return poll();
+      S.stopped = true;
+      $("app").innerHTML = "";
+      var p = document.createElement("p"); p.className = "gone"; p.textContent = "Latens is restarting. It opens in a new tab; you can close this one. If nothing opens, look at the Latens window.";
+      $("app").appendChild(p);
+    });
+  });
+
   function poll() {
     if (S.stopped) return;
     api("GET", "/api/state").then(function (j) {
@@ -378,7 +442,7 @@ footer { margin-top: 26px; }
         return;
       }
       S.balance = j.balance; S.job = j.job; S.address = j.address; S.host = j.host;
-      renderNets(j.networks || []); renderBalance(); renderResult();
+      renderNets(j.networks || []); renderBalance(); renderResult(); renderUpdate(j.update, j.version);
       $("myaddr").textContent = j.address;
       $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + j.address;
       if (j.host) $("get-note").textContent = "This computer holds the network's treasury wallet, so you are the one who hands out coins. Use the Send tab with your friend's address. To ask someone else for coins, send them this request:";

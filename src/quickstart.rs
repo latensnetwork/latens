@@ -449,20 +449,91 @@ fn status_line(n: &Net, has_peers: bool) -> String {
 /// `latens wallet --key K --genesis G --cache C <transport flags> --peer ... <extra>`:
 /// uses the networks that reached a host node; if none has yet, all that are running.
 fn wallet_command(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], extra: &[String]) -> Command {
+    let mut c = Command::new(me());
+    c.args(["wallet", "--key"]).arg(key).arg("--genesis").arg(genesis).arg("--cache").arg(data.join("wallet.chain"));
+    net_args(&mut c, nets, peers);
+    c.args(extra);
+    c
+}
+
+fn net_args(c: &mut Command, nets: &[Net], peers: &[String]) {
     let mut use_: Vec<(Tier, SocketAddr)> =
         nets.iter().filter(|n| n.state.load(Ordering::SeqCst) == 1).filter_map(|n| n.socks.map(|s| (n.tier, s))).collect();
     if use_.is_empty() {
         use_ = nets.iter().filter_map(|n| n.socks.map(|s| (n.tier, s))).collect();
     }
-    let mut c = Command::new(me());
-    c.args(["wallet", "--key"]).arg(key).arg("--genesis").arg(genesis).arg("--cache").arg(data.join("wallet.chain"));
     c.args(transport_args(&use_));
     // Only the host addresses on the networks in use (no "ignoring peer" noise).
     for p in peers.iter().filter(|p| PeerAddr::parse(p).is_some_and(|a| use_.iter().any(|(t, _)| *t == a.tier()))) {
         c.args(["--peer", p]);
     }
-    c.args(extra);
-    c
+}
+
+/// `latens update check|download ...` with the networks that work right now.
+fn update_command(what: &str, nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> Result<String, String> {
+    let mut c = Command::new(me());
+    c.args(["update", what, "--dir"]).arg(crate::update::dir_in(data)).arg("--genesis").arg(genesis);
+    net_args(&mut c, nets, peers);
+    let o = mn::run_tied_output_stdin(&mut c, None).map_err(|e| e.to_string())?;
+    let err = String::from_utf8_lossy(&o.stderr);
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        Err(err.lines().rev().find_map(|l| l.trim().strip_prefix("error: ")).unwrap_or("the updater stopped").to_string())
+    }
+}
+
+/// Starts `exe` with the arguments this program got, in its place (same window).
+fn start_instead(exe: &Path) -> ! {
+    let mut c = Command::new(exe);
+    c.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = c.exec();
+        fail(&format!("Could not start Latens again ({e}). Close this window and start Latens as usual."));
+    }
+    #[cfg(not(unix))]
+    match c.status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(0)),
+        Err(e) => fail(&format!("Could not start Latens again ({e}). Close this window and start Latens as usual.")),
+    }
+}
+
+fn updates_for(nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> Option<crate::ui::Updates> {
+    use crate::update as up;
+    let id = crate::genesis::GenesisFile::load(genesis).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).ok()?;
+    let part = up::part_path(&up::dir_in(data));
+    let (nets, genesis, data, peers) = (nets.to_vec(), genesis.to_path_buf(), data.to_path_buf(), peers.to_vec());
+    let auto = !data.join("no-update-check").exists();
+    let (n2, g2, d2, p2) = (nets.clone(), genesis.clone(), data.clone(), peers.clone());
+    Some(crate::ui::Updates {
+        check: Box::new(move || {
+            let out = update_command("check", &nets, &genesis, &data, &peers)?;
+            if !out.contains("[update] offered ") {
+                return Ok(None);
+            }
+            let m = up::saved_offer(&up::dir_in(&data), &id, env!("CARGO_PKG_VERSION"), &up::release_key());
+            Ok(m.map(|m| {
+                let file = m.file_for(up::platform());
+                crate::ui::Offer {
+                    size: file.map_or(0, |f| f.0),
+                    full: m.full || file.is_none(),
+                    version: m.version,
+                    notes: m.notes,
+                    min_height: m.min_height,
+                }
+            }))
+        }),
+        download: Box::new(move || update_command("download", &n2, &g2, &d2, &p2).map(|_| ())),
+        have: Box::new(move || std::fs::metadata(&part).map_or(0, |m| m.len())),
+        restart: Box::new(|| {
+            println!("\nRestarting Latens to finish the update...\n");
+            mn::kill_all();
+            start_instead(&me())
+        }),
+        auto,
+    })
 }
 
 /// The wallet app (ui.rs): opens in the browser, runs until the user quits.
@@ -471,6 +542,7 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
     getrandom::getrandom(&mut tb).expect("os randomness");
     let (nets_w, key_w, genesis_w, data_w, peers_w) =
         (nets.to_vec(), key.to_path_buf(), genesis.to_path_buf(), data.to_path_buf(), peers.to_vec());
+    let updates = if host_machine { None } else { updates_for(nets, genesis, data, peers) };
     let (nets_s, peers_s) = (nets.to_vec(), peers.to_vec());
     let mut vk_cmd = Command::new(me());
     vk_cmd.args(["view-key", "--key"]).arg(key);
@@ -508,6 +580,7 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
             std::process::exit(0)
         }),
         open_browser: !args.iter().any(|a| a == "--no-browser") && std::env::var_os("LATENS_NO_BROWSER").is_none(),
+        updates,
     };
     if let Err(e) = crate::ui::run(cfg) {
         eprintln!("could not start the wallet app ({e}); use `latens quickstart --text` for the text menu");
@@ -527,6 +600,14 @@ fn join(args: &[String]) {
     let peers = read_peers(&netdir.join("peers.txt"));
     if peers.is_empty() {
         fail("network/peers.txt has no node addresses yet. The host must run \"Host Network\" once, then share the `network` folder.");
+    }
+    // An update the user asked for last time: put it in place before anything starts.
+    if let (Ok(exe), Ok(spec)) = (std::env::current_exe(), crate::genesis::GenesisFile::load(&genesis).and_then(|g| g.to_spec())) {
+        let id = hex::encode(spec.id());
+        let dir = crate::update::dir_in(&data);
+        if let Some(new) = crate::update::apply_staged(&exe, &dir, &id, env!("CARGO_PKG_VERSION"), &crate::update::release_key()) {
+            start_instead(&new);
+        }
     }
     // Wallet key: the host's treasury on the host machine, otherwise our own.
     let host_key = base.join("host-secrets").join("treasury.wallet");
@@ -633,9 +714,9 @@ fn join(args: &[String]) {
             "2" => {
                 let to = prompt("Recipient address: ");
                 let amount = prompt("Amount (LTNS): ");
-                let mut fee = prompt("Fee (LTNS) [0.1]: ");
+                let mut fee = prompt("Fee (LTNS) [0.001]: ");
                 if fee.is_empty() {
-                    fee = "0.1".into();
+                    fee = "0.001".into();
                 }
                 if to.is_empty() || amount.is_empty() {
                     continue;

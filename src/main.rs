@@ -17,6 +17,7 @@ mod receipt;
 mod relay;
 mod transport;
 mod ui;
+mod update;
 mod wallet;
 mod zk;
 #[cfg(feature = "bluetooth")]
@@ -336,6 +337,7 @@ fn main() {
         }
         Some("node") => run_node(&args[1..]),
         Some("wallet") => run_wallet(&args[1..]),
+        Some("update") => run_update(&args[1..]),
         Some("supply") => run_supply(&args[1..]),
         Some("invoice") => invoice_cli(&args[1..]),
         Some("view-key") => {
@@ -564,6 +566,7 @@ fn run_node(args: &[String]) {
         eprintln!("warning: hybrid mode on a validator: outbound clearnet sync shows clearnet peers this IP runs Latens");
     }
     let cfg = net::NodeConfig {
+        updates_dir: flag(args, "--data-dir").map(|d| update::dir_in(Path::new(&d))),
         transport: transport_args(args),
         listen: flag(args, "--listen")
             .unwrap_or_else(|| "127.0.0.1:9735".into())
@@ -692,6 +695,34 @@ fn write_bincode<T: serde::Serialize>(path: &Path, v: &T) {
         if std::fs::write(&tmp, b).is_ok() {
             let _ = std::fs::rename(tmp, path);
         }
+    }
+}
+
+/// `latens update check|download --dir D --genesis G <transport flags> --peer ...`: used by the
+/// wallet app (see update.rs). Has no access to the wallet key.
+fn run_update(args: &[String]) {
+    let genesis_file = PathBuf::from(need(args, "--genesis"));
+    let dir = PathBuf::from(need(args, "--dir"));
+    let id = GenesisFile::load(&genesis_file).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).unwrap_or_else(|e| die(e));
+    let (key, own) = (update::release_key(), env!("CARGO_PKG_VERSION"));
+    let transport = net::Transport::new(wallet_transport_args(args));
+    let peers = accepted_peers(&transport, flags(args, "--peer"));
+    let rt = runtime();
+    match args.first().map(String::as_str) {
+        Some("check") => match rt.block_on(update::check(&transport, &peers, &dir, &id, own, &key)) {
+            Ok(Some(m)) => println!("[update] offered {}", m.version),
+            Ok(None) => println!("[update] none"),
+            Err(e) => die(e),
+        },
+        Some("download") => {
+            let m = update::saved_offer(&dir, &id, own, &key).unwrap_or_else(|| die("there is no update to download"));
+            if m.full {
+                die("this update needs the full download from latensnetwork.com");
+            }
+            rt.block_on(update::download(&transport, &peers, &dir, &m, &genesis_file)).unwrap_or_else(|e| die(e));
+            println!("[update] ready {}", m.version);
+        }
+        _ => usage(),
     }
 }
 
