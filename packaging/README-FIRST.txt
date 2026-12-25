@@ -43,6 +43,13 @@ Your wallet key file is  latens-data/my.wallet . Wallets made before
 v0.9.8 have no recovery phrase: back that file up; whoever has it has
 your coins. Deleting the folder deletes the wallet file.
 
+UPDATES: when a new version is out, the wallet shows "Update" at the top. It
+asks the same network nodes it already uses (over I2P and Tor), never a
+website, and only accepts a program signed with the Latens release key.
+Nothing is downloaded or changed until you press the button. Your wallet file
+is not touched, and the old program is kept as latens.old. To stop it from
+checking by itself, make an empty file  latens-data/no-update-check .
+
 If Tor is blocked where you are, it switches to Snowflake bridges
 automatically. You can also put bridge lines from
 https://bridges.torproject.org into  latens-data/bridges.txt .

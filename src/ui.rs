@@ -104,6 +104,40 @@ pub struct Config {
     /// The network's chain id (from genesis.json). Anything other than mainnet shows a red
     /// TESTNET banner and "TESTNET" in the tab title.
     pub chain_id: String,
+    /// Wallet updates; None on the host's own machine.
+    pub updates: Option<Updates>,
+}
+
+/// See update.rs. `check` and `download` take a while; the app calls them on their own threads.
+pub struct Updates {
+    /// Asks the nodes. Ok(None) = this is the newest version.
+    pub check: Box<dyn Fn() -> Result<Option<Offer>, String> + Send + Sync>,
+    pub download: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// Bytes downloaded so far.
+    pub have: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Stops everything and starts Latens again (which puts the new program in place).
+    pub restart: Box<dyn Fn() + Send + Sync>,
+    /// Check by itself? (Off when latens-data/no-update-check exists.)
+    pub auto: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Offer {
+    pub version: String,
+    pub notes: String,
+    pub min_height: u64,
+    pub size: u64,
+    /// The one-click update can't do this one: the full download is needed.
+    pub full: bool,
+}
+
+#[derive(Default)]
+struct UpdState {
+    offer: Option<Offer>,
+    /// "" | "checking" | "downloading" | "ready"
+    step: &'static str,
+    message: String,
+    failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +172,7 @@ struct State {
     balance_unix: u64,
     job: Job,
     log: String,
+    upd: UpdState,
     /// Set after a send so the next auto-refresh happens right away.
     stale: bool,
 }
@@ -447,6 +482,24 @@ fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn upd_json(sh: &Shared, u: &UpdState) -> String {
+    let Some(up) = &sh.cfg.updates else { return "null".into() };
+    let offer = match &u.offer {
+        Some(o) => format!(
+            "{{\"version\":{},\"notes\":{},\"min_height\":{},\"size\":{},\"full\":{}}}",
+            jstr(&o.version), jstr(&o.notes), o.min_height, o.size, o.full
+        ),
+        None => "null".into(),
+    };
+    format!(
+        "{{\"offer\":{offer},\"step\":{},\"have\":{},\"message\":{},\"failed\":{}}}",
+        jstr(u.step),
+        if u.step == "downloading" { (up.have)() } else { 0 },
+        jstr(&u.message),
+        u.failed
+    )
+}
+
 fn state_json(sh: &Shared) -> String {
     let nets = (sh.cfg.networks)();
     let st = sh.st.lock().unwrap();
@@ -467,7 +520,7 @@ fn state_json(sh: &Shared) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"address\":{},\"long_address\":{},\"fingerprint\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
+        "{{\"address\":{},\"long_address\":{},\"fingerprint\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
         jstr(&sh.cfg.address),
         jstr(&sh.cfg.long_address),
         jstr(&sh.cfg.fingerprint),
@@ -478,6 +531,8 @@ fn state_json(sh: &Shared) -> String {
         st.job.running,
         st.job.ok,
         jstr(&st.job.message),
+        env!("CARGO_PKG_VERSION"),
+        upd_json(sh, &st.upd),
         st.ai.running,
         st.ai.ok,
         jstr(&st.ai.text),
@@ -536,6 +591,65 @@ fn start_job(sh: &Arc<Shared>, kind: &'static str, args: Vec<String>) -> bool {
         sh.busy.store(false, Ordering::SeqCst);
     });
     true
+}
+
+/// Checks for an update, or downloads the one on offer, on its own thread. False = already at it
+/// (or nothing to do).
+fn start_update(sh: &Arc<Shared>, download: bool) -> bool {
+    if sh.cfg.updates.is_none() {
+        return false;
+    }
+    {
+        let mut st = sh.st.lock().unwrap();
+        let can = st.upd.step.is_empty() && (!download || st.upd.offer.as_ref().is_some_and(|o| !o.full));
+        if !can {
+            return false;
+        }
+        st.upd = UpdState { offer: st.upd.offer.take(), step: if download { "downloading" } else { "checking" }, ..Default::default() };
+    }
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        let up = sh.cfg.updates.as_ref().expect("checked above");
+        if download {
+            let r = (up.download)();
+            let u = &mut sh.st.lock().unwrap().upd;
+            match r {
+                Ok(()) => u.step = "ready",
+                Err(e) => {
+                    u.step = "";
+                    u.failed = true;
+                    u.message = format!("The update did not work: {e}. Your wallet is unchanged.");
+                }
+            }
+        } else {
+            let r = (up.check)();
+            let u = &mut sh.st.lock().unwrap().upd;
+            u.step = "";
+            match r {
+                Ok(Some(o)) => u.offer = Some(o),
+                Ok(None) => {
+                    u.offer = None;
+                    u.message = "You have the newest version.".into();
+                }
+                Err(_) => {
+                    u.failed = true;
+                    u.message = "Could not check for updates right now.".into();
+                }
+            }
+        }
+    });
+    true
+}
+
+/// First check once the wallet has synced, then every 6 hours.
+fn update_loop(sh: Arc<Shared>) {
+    while sh.st.lock().unwrap().balance.is_none() {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    loop {
+        start_update(&sh, false);
+        std::thread::sleep(Duration::from_secs(6 * 3600));
+    }
 }
 
 fn auto_refresh_loop(sh: Arc<Shared>) {
@@ -824,6 +938,28 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
             });
             json(&mut s, 200, "{\"started\":true}")
         }
+        ("POST", "/api/update/check") | ("POST", "/api/update/get") => {
+            if start_update(&sh, r.path.ends_with("get")) {
+                json(&mut s, 200, "{\"started\":true}")
+            } else {
+                json(&mut s, 409, "{\"error\":\"busy\"}")
+            }
+        }
+        ("POST", "/api/update/restart") => {
+            // never in the middle of a payment
+            if sh.st.lock().unwrap().upd.step != "ready" {
+                return json(&mut s, 409, "{\"error\":\"The update is not ready.\"}");
+            }
+            if sh.busy.swap(true, Ordering::SeqCst) {
+                return json(&mut s, 409, "{\"error\":\"The wallet is busy. Try again in a moment.\"}");
+            }
+            json(&mut s, 200, "{\"bye\":true}");
+            let _ = s.flush();
+            drop(s);
+            if let Some(u) = &sh.cfg.updates {
+                (u.restart)();
+            }
+        }
         ("POST", "/api/quit") => {
             json(&mut s, 200, "{\"bye\":true}");
             let _ = s.flush();
@@ -860,6 +996,10 @@ pub fn run(cfg: Config) -> io::Result<()> {
     }
     let bg = sh.clone();
     std::thread::spawn(move || auto_refresh_loop(bg));
+    if sh.cfg.updates.as_ref().is_some_and(|u| u.auto) {
+        let bg = sh.clone();
+        std::thread::spawn(move || update_loop(bg));
+    }
     for conn in listener.incoming() {
         if let Ok(s) = conn {
             let sh = sh.clone();
@@ -1044,6 +1184,7 @@ mod rt1_poc {
             }),
             networks: Box::new(Vec::new),
             on_quit: Box::new(|| {}),
+            updates: None,
             open_browser: false,
             chain_id: "latens-devnet".into(),
         };

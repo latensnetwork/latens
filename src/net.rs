@@ -172,6 +172,11 @@ pub enum Msg {
     /// MAX_BLOCKS_PER_BATCH and a byte budget). Older nodes don't know it and hang up; the
     /// client then falls back to `GetBlocks` (see `Session::get_blocks_batch`).
     GetBlocksMany { from_height: u64, max: u32 },
+    // ---- v0.9.11, network only: signed wallet updates (see update.rs) ----
+    /// Part of the update offer (`item` all zero) or of the program file with that SHA-256.
+    GetUpdate { item: [u8; 32], offset: u64 },
+    /// `total` 0 = we have no such thing.
+    UpdateData { total: u64, data: Vec<u8> },
 }
 
 fn invalid<E: std::fmt::Display>(e: E) -> io::Error {
@@ -369,6 +374,7 @@ pub(crate) fn msg_cost(m: &Msg) -> f64 {
         Msg::Tip { .. } | Msg::Hashes { .. } => 1.0,
         Msg::Evidence(_) => 6.0,
         Msg::Claim(_) => 6.0,
+        Msg::GetUpdate { .. } | Msg::UpdateData { .. } => 1.0,
     }
 }
 
@@ -470,6 +476,19 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Like `request`, without the second try (an older node hangs up on what it doesn't know).
+    pub async fn request_once(&mut self, msg: &Msg) -> io::Result<Msg> {
+        let stream = match self.stream.as_mut() {
+            Some(s) => s,
+            None => self.stream.insert(self.t.connect(&self.peer).await?),
+        };
+        let r = exchange(stream, msg).await;
+        if r.is_err() {
+            self.stream = None;
+        }
+        r
     }
 
     pub async fn get_tip(&mut self) -> io::Result<(u64, Hash)> {
@@ -985,6 +1004,8 @@ pub async fn sync_chain_hybrid(
 // Node
 // ------------------------------------------------------------
 pub struct NodeConfig {
+    /// Signed wallet updates to hand out, if this folder exists (see update.rs).
+    pub updates_dir: Option<std::path::PathBuf>,
     /// Which tiers are enabled and where their proxies are.
     pub transport: TransportConfig,
     /// Must be loopback; expose it only through a Tor hidden service / I2P server tunnel.
@@ -1050,6 +1071,8 @@ pub struct Node {
     verify_budget: Semaphore,
     /// Global budget for serving block downloads (bandwidth amplification guard).
     serve_budget: Mutex<TokenBucket>,
+    /// Global budget for handing out wallet updates (at most 1 MB/s; never starves block serving).
+    update_budget: Mutex<TokenBucket>,
     signer: Option<SigningKey>,
     /// Outbound clearnet sync lane (hybrid mode only).
     clearnet: Option<ClearnetSync>,
@@ -1105,6 +1128,7 @@ impl Node {
             }),
             verify_budget: Semaphore::new(4),
             serve_budget: Mutex::new(TokenBucket::new(20.0, 40.0)),
+            update_budget: Mutex::new(TokenBucket::new(8.0, 40.0)),
             signer,
             clearnet: cfg.clearnet.as_ref().map(|c| ClearnetSync::new(c.peers.clone())),
             clearnet_serve_budget: Mutex::new(TokenBucket::new(200.0, 400.0)),
@@ -1372,6 +1396,9 @@ impl Node {
                 // believing it is caught up.
                 return Ok(());
             }
+            if matches!(msg, Msg::GetUpdate { .. }) && !self.update_budget.lock().unwrap().allow() {
+                return Ok(()); // wallet downloads get their own small share; the wallet waits and goes on
+            }
             if let Some(reply) = self.handle_msg(msg, frame_len).await {
                 timeout(IO_TIMEOUT, write_msg(&mut stream, &reply))
                     .await
@@ -1431,6 +1458,13 @@ impl Node {
             }
             // Relay frames belong to the Bluetooth path only.
             Msg::Blocks(_) | Msg::Relay { .. } => None,
+            // (budget: handle_conn)
+            Msg::GetUpdate { item, offset } => {
+                let dir = self.cfg.updates_dir.clone()?;
+                let (total, data) = tokio::task::spawn_blocking(move || crate::update::serve(&dir, &item, offset)).await.ok()?;
+                Some(Msg::UpdateData { total, data })
+            }
+            Msg::UpdateData { .. } => None,
         }
     }
 
@@ -2426,6 +2460,7 @@ mod rt2_poc_net {
     }
     fn node(c: Blockchain) -> Arc<Node> {
         let cfg = NodeConfig {
+            updates_dir: None,
             transport: TransportConfig { i2p_socks: None, yggdrasil: false, tor_socks: None, ..TransportConfig::default() },
             listen: "127.0.0.1:1".parse().unwrap(),
             listen_yggdrasil: None,

@@ -23,6 +23,7 @@ pub mod receipt;
 pub mod relay;
 pub mod transport;
 pub mod ui;
+pub mod update;
 pub mod wallet;
 pub mod zk;
 #[cfg(feature = "bluetooth")]
