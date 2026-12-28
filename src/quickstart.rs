@@ -339,6 +339,10 @@ fn host(args: &[String]) {
     let netdir = base.join("network");
     let data = base.join("latens-data");
     std::fs::create_dir_all(&data).ok();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().map(strip_verbatim).unwrap_or(exe);
+        crate::update::finish_interrupted(&exe, &crate::update::dir_in(&data));
+    }
     if !secrets.join("validator-0.key").exists() {
         println!("This folder has no network to host yet.");
         if prompt("Create a new network now? [y/N] ").to_lowercase().starts_with('y') {
@@ -513,7 +517,7 @@ fn start_instead(exe: &Path) -> ! {
 fn updates_for(nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> Option<crate::ui::Updates> {
     use crate::update as up;
     let id = crate::genesis::GenesisFile::load(genesis).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).ok()?;
-    let part = up::part_path(&up::dir_in(data));
+    let dir = up::dir_in(data);
     let (nets, genesis, data, peers) = (nets.to_vec(), genesis.to_path_buf(), data.to_path_buf(), peers.to_vec());
     let auto = !data.join("no-update-check").exists();
     let (n2, g2, d2, p2) = (nets.clone(), genesis.clone(), data.clone(), peers.clone());
@@ -523,23 +527,21 @@ fn updates_for(nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> O
             if !out.contains("[update] offered ") {
                 return Ok(None);
             }
-            let m = up::saved_offer(&up::dir_in(&data), &id, env!("CARGO_PKG_VERSION"), &up::release_key());
-            Ok(m.map(|m| {
-                let file = m.file_for(up::platform());
-                crate::ui::Offer {
-                    size: file.map_or(0, |f| f.0),
-                    full: m.full || file.is_none(),
-                    version: m.version,
-                    notes: m.notes,
-                    min_height: m.min_height,
-                }
+            let m = up::saved_offer(&up::dir_in(&data), &id, env!("CARGO_PKG_VERSION"), &up::release_keys());
+            Ok(m.map(|m| crate::ui::Offer {
+                size: m.download_size(up::platform(), &base_dir()),
+                full: m.needs_full(up::platform()),
+                version: m.version,
+                notes: m.notes,
+                min_height: m.min_height,
             }))
         }),
         download: Box::new(move || update_command("download", &n2, &g2, &d2, &p2).map(|_| ())),
-        have: Box::new(move || std::fs::metadata(&part).map_or(0, |m| m.len())),
+        have: Box::new(move || up::have_bytes(&dir)),
         restart: Box::new(|| {
             println!("\nRestarting Latens to finish the update...\n");
             mn::kill_all();
+            managed_tor::stop_ours(); // the update may replace it, and the new Latens must not reuse the old one
             start_instead(&me())
         }),
         auto,
@@ -615,7 +617,10 @@ fn join(args: &[String]) {
     if let (Ok(exe), Ok(spec)) = (std::env::current_exe(), crate::genesis::GenesisFile::load(&genesis).and_then(|g| g.to_spec())) {
         let id = hex::encode(spec.id());
         let dir = crate::update::dir_in(&data);
-        if let Some(new) = crate::update::apply_staged(&exe, &dir, &id, env!("CARGO_PKG_VERSION"), &crate::update::release_key()) {
+        // the real file, not a link to it: its folder is where the bundled Tor is
+        let exe = exe.canonicalize().map(strip_verbatim).unwrap_or(exe);
+        let tor_works = || managed_tor::bundled_tor().is_some_and(|t| managed_tor::starts(&t));
+        if let Some(new) = crate::update::apply_staged(&exe, &dir, &id, env!("CARGO_PKG_VERSION"), &crate::update::release_keys(), &tor_works) {
             start_instead(&new);
         }
     }

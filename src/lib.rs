@@ -21,6 +21,7 @@ pub mod phrase;
 pub mod quickstart;
 pub mod receipt;
 pub mod relay;
+pub mod swap;
 pub mod transport;
 pub mod ui;
 pub mod update;
