@@ -285,9 +285,17 @@ footer { margin-top: 26px; }
     <summary>Technical details</summary>
     <pre id="log">Nothing yet.</pre>
   </details>
+  <details id="about">
+    <summary>About Latens</summary>
+    <p class="note"><span id="about-ver">Latens</span>, Mainnet Beta. Not independently audited yet.</p>
+    <p class="note">Website: <code>https://latensnetwork.com</code><br>Source code: <code>https://github.com/latensnetwork/latens</code></p>
+    <p class="note">Release key fingerprint: <code id="about-keys" style="overflow-wrap:anywhere;white-space:pre-wrap"></code></p>
+    <p class="note"><b>A fake copy can show this too. Check your download before the first start: latensnetwork.com</b></p>
+  </details>
   <footer>
     <button class="link" id="quit" type="button">Quit Latens</button>
     <p class="help" style="margin-top:14px"><span id="ver"></span> <button class="link" id="upd-check" type="button" style="font-size:13px" hidden>Check for updates</button> <span id="upd-msg" role="status"></span></p>
+    <p class="help">Developed by Ghost 👻</p>
   </footer>
 </main>
 
@@ -443,6 +451,8 @@ footer { margin-top: 26px; }
       }
       S.balance = j.balance; S.job = j.job; S.address = j.address; S.host = j.host;
       renderNets(j.networks || []); renderBalance(); renderResult(); renderUpdate(j.update, j.version);
+      $("about-ver").textContent = "Latens v" + j.version;
+      $("about-keys").textContent = (j.release_keys || []).join("\n");
       $("myaddr").textContent = j.address;
       $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + j.address;
       if (j.host) $("get-note").textContent = "This computer holds the network's treasury wallet, so you are the one who hands out coins. Use the Send tab with your friend's address. To ask someone else for coins, send them this request:";

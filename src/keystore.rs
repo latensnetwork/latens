@@ -147,6 +147,26 @@ pub fn init_from_stdin_if_requested(args: &[String]) {
     }
 }
 
+/// What to say when a question can't be answered because the input is closed.
+pub const INPUT_ENDED: &str = "The input ended before this was answered, so it was cancelled. Nothing more was done.";
+
+/// One typed line without the spaces around it; None = the input has ended (or can't be read).
+pub fn read_answer(input: &mut impl BufRead) -> Option<String> {
+    let mut s = String::new();
+    match input.read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim().to_string()),
+    }
+}
+
+/// Hidden typing. Err(INPUT_ENDED) when the input is closed.
+pub fn ask_hidden(q: &str, what: &str) -> Result<String, String> {
+    rpassword::prompt_password(q).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => INPUT_ENDED.to_string(),
+        _ => format!("could not read the {what}: {e}"),
+    })
+}
+
 /// The passphrase for a protected file: already known, else asked for on the terminal.
 pub fn passphrase_for(path: &Path, text: &str) -> io::Result<String> {
     if let Some(p) = known_passphrase() {
@@ -166,7 +186,7 @@ pub fn passphrase_for(path: &Path, text: &str) -> io::Result<String> {
 /// Asks (hidden typing, up to 3 tries) until the passphrase opens the file text.
 pub fn prompt_existing(text: &str, label: &str) -> Result<String, String> {
     for attempt in 1..=3 {
-        let p = rpassword::prompt_password(format!("Passphrase for {label}: ")).map_err(|e| format!("could not read the passphrase: {e}"))?;
+        let p = ask_hidden(&format!("Passphrase for {label}: "), "passphrase")?;
         match decrypt(text, &p) {
             Ok(_) => return Ok(p),
             Err(e) => {
@@ -195,12 +215,12 @@ pub fn prompt_new_passphrase() -> Result<String, String> {
          There is NO way to recover it. If you lose it, the coins are gone. Write it down and keep it offline."
     );
     for _ in 0..3 {
-        let a = rpassword::prompt_password("New passphrase: ").map_err(|e| format!("could not read the passphrase: {e}"))?;
+        let a = ask_hidden("New passphrase: ", "passphrase")?;
         if let Err(e) = check_new_passphrase(&a) {
             eprintln!("{e}");
             continue;
         }
-        let b = rpassword::prompt_password("Type it again: ").map_err(|e| format!("could not read the passphrase: {e}"))?;
+        let b = ask_hidden("Type it again: ", "passphrase")?;
         if a == b {
             return Ok(a);
         }
@@ -286,6 +306,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn closed_input_is_not_an_answer() {
+        let mut i = &b" y \n\nlast"[..];
+        assert_eq!([read_answer(&mut i), read_answer(&mut i), read_answer(&mut i), read_answer(&mut i)], [Some("y".into()), Some("".into()), Some("last".into()), None]);
     }
 
     #[test]

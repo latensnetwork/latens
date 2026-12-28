@@ -9,7 +9,7 @@
 //!
 //! Old wallets (one random key, no phrase) keep working as before.
 
-use crate::genesis;
+use crate::{genesis, keystore};
 use crate::wallet::Keys;
 use bip39::{Language, Mnemonic};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -63,12 +63,51 @@ fn out_path(args: &[String]) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn line(q: &str) -> String {
+/// One typed answer. If the input has ended there will never be one: stop, no wallet is made.
+fn line(q: &str) -> Result<String, String> {
     print!("{q}");
     let _ = io::stdout().flush();
-    let mut s = String::new();
-    let _ = io::stdin().lock().read_line(&mut s);
-    s.trim().to_string()
+    answer(&mut io::stdin().lock())
+}
+
+/// (A last line that was cut off before Enter doesn't count as an answer either.)
+fn answer(input: &mut impl BufRead) -> Result<String, String> {
+    let mut s = Zeroizing::new(String::new());
+    match input.read_line(&mut s) {
+        Ok(_) if s.ends_with('\n') => Ok(s.trim().to_string()),
+        _ => Err(ended()),
+    }
+}
+
+fn ended() -> String {
+    format!("{} No wallet was created.", keystore::INPUT_ENDED)
+}
+
+/// Collects 24 hidden words, however many are typed per line. Several empty lines in a row = the input
+/// is gone (a closed window reads as empty lines, forever).
+fn collect_words(mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<Zeroizing<String>, String> {
+    let mut all = Zeroizing::new(String::new());
+    let (mut count, mut empty) = (0usize, 0);
+    while count < WORDS {
+        let label = if count == 0 { format!("Words 1-{WORDS}: ") } else { format!("Words {}-{WORDS}: ", count + 1) };
+        let t = Zeroizing::new(ask(&label)?);
+        let n = t.split_whitespace().count();
+        if n == 0 {
+            empty += 1;
+            if empty == 5 {
+                return Err(ended());
+            }
+            continue;
+        }
+        empty = 0;
+        all.push(' ');
+        all.push_str(&t);
+        count += n;
+        if count < WORDS {
+            println!("  got {count} of {WORDS} words");
+        }
+    }
+    Ok(all)
 }
 
 fn clear_screen() {
@@ -118,7 +157,7 @@ pub fn cli_new(args: &[String]) -> Result<(), String> {
     loop {
         clear_screen();
         show(&w);
-        line("\nPress Enter once you have written all 24 words down... ");
+        line("\nPress Enter once you have written all 24 words down... ").inspect_err(|_| clear_screen())?;
         clear_screen();
         println!("\nCheck: type the words you wrote down at these positions (the phrase is hidden now).\n");
         let mut picks: Vec<usize> = Vec::new();
@@ -133,7 +172,7 @@ pub fn cli_new(args: &[String]) -> Result<(), String> {
         picks.sort_unstable();
         let mut ok = true;
         for &i in &picks {
-            let a = Zeroizing::new(line(&format!("  Word number {}: ", i + 1)).to_lowercase());
+            let a = Zeroizing::new(line(&format!("  Word number {}: ", i + 1))?.to_lowercase());
             if a.as_str() != w[i] {
                 ok = false;
             }
@@ -142,7 +181,7 @@ pub fn cli_new(args: &[String]) -> Result<(), String> {
             break;
         }
         println!("\nThat didn't match what you were shown.");
-        let again = line("Show the 24 words again? [Y/n] (n = stop, no wallet is created) ");
+        let again = line("Show the 24 words again? [Y/n] (n = stop, no wallet is created) ")?;
         if again.to_lowercase().starts_with('n') {
             clear_screen();
             return Err("stopped: no wallet was created".into());
@@ -165,8 +204,11 @@ pub fn cli_restore(args: &[String]) -> Result<(), String> {
     let out = out_path(args)?;
     let text = Zeroizing::new(if args.iter().any(|a| a == "--phrase-stdin") {
         let mut s = String::new();
-        io::stdin().lock().read_line(&mut s).map_err(|e| format!("could not read the phrase: {e}"))?;
-        s
+        match io::stdin().lock().read_line(&mut s) {
+            Ok(0) => return Err(ended()),
+            Ok(_) => s,
+            Err(e) => return Err(format!("could not read the phrase: {e}")),
+        }
     } else {
         if !io::stdin().is_terminal() {
             return Err("wallet-restore needs a terminal window (or --phrase-stdin)".into());
@@ -178,22 +220,7 @@ pub fn cli_restore(args: &[String]) -> Result<(), String> {
         );
         let mut tries = 0;
         loop {
-            let mut all = Zeroizing::new(String::new());
-            let mut count = 0usize;
-            while count < WORDS {
-                let label = if count == 0 { format!("Words 1-{WORDS}: ") } else { format!("Words {}-{WORDS}: ", count + 1) };
-                let t = Zeroizing::new(rpassword::prompt_password(label).map_err(|e| format!("could not read the phrase: {e}"))?);
-                let n = t.split_whitespace().count();
-                if n == 0 {
-                    continue;
-                }
-                all.push(' ');
-                all.push_str(&t);
-                count += n;
-                if count < WORDS {
-                    println!("  got {count} of {WORDS} words");
-                }
-            }
+            let all = collect_words(|q| keystore::ask_hidden(q, "phrase"))?;
             match parse(&all) {
                 Ok(_) => break all.to_string(),
                 Err(e) => {
@@ -272,5 +299,24 @@ mod tests {
         if !PIN.is_empty() {
             assert_eq!(got, PIN, "phrase key derivation changed: every phrase wallet would restore wrong");
         }
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_never_an_answer() {
+        assert_eq!(answer(&mut &b" word \n"[..]).unwrap(), "word");
+        assert_eq!(answer(&mut &b"\n"[..]).unwrap(), "");
+        for cut in [&b""[..], &b"word"[..]] {
+            assert!(answer(&mut &*cut).unwrap_err().contains("No wallet was created"));
+        }
+        // a closed window: an error, or empty lines forever
+        assert!(collect_words(|_| Err(keystore::INPUT_ENDED.into())).is_err());
+        let mut asked = 0;
+        assert!(collect_words(|_| { asked += 1; Ok(String::new()) }).is_err());
+        assert_eq!(asked, 5);
+        let mut lines = vec!["a b c", "", "d"].into_iter();
+        assert!(collect_words(|_| lines.next().map(String::from).ok_or_else(ended)).is_err(), "never goes on with part of a phrase");
+        let w = words(&[7; 32]);
+        let mut lines = vec![String::new(), w[..10].join(" "), String::new(), w[10..].join(" ")].into_iter();
+        assert_eq!(*parse(&collect_words(|_| Ok(lines.next().unwrap())).unwrap()).unwrap(), [7; 32]);
     }
 }

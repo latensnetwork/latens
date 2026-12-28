@@ -1,5 +1,5 @@
-//! Latens: an EXPERIMENTAL shielded-payment chain. Not audited. Not production-ready.
-//! See README.md for what still blocks a real launch.
+//! Latens: a private-payments chain (node and wallet). Mainnet Beta, live since December 2, 2026.
+//! NOT independently audited yet: see README.md and ROADMAP.md for what is still open.
 
 mod ai;
 mod blocklog;
@@ -15,6 +15,7 @@ mod phrase;
 mod quickstart;
 mod receipt;
 mod relay;
+mod swap;
 mod transport;
 mod ui;
 mod update;
@@ -120,6 +121,8 @@ fn usage() -> ! {
                                        Validates a genesis file offline and prints the genesis
                                        id, the supply and the Halo2 circuit fingerprint.
                                        Publish all three with the release.
+  latens version                      This program's version and the release keys built into it (compare
+                                       them with latensnetwork.com). Same as `latens update-keys`.
   latens ask <question>               Ask the optional local AI helper (Ollama on THIS computer,
                                        127.0.0.1 only; see ai.rs). It can never move coins.
 
@@ -338,6 +341,7 @@ fn main() {
         Some("node") => run_node(&args[1..]),
         Some("wallet") => run_wallet(&args[1..]),
         Some("update") => run_update(&args[1..]),
+        Some("version" | "--version" | "update-keys") => println!("latens {}\n{}", env!("CARGO_PKG_VERSION"), update::describe_keys()),
         Some("supply") => run_supply(&args[1..]),
         Some("invoice") => invoice_cli(&args[1..]),
         Some("view-key") => {
@@ -704,22 +708,19 @@ fn run_update(args: &[String]) {
     let genesis_file = PathBuf::from(need(args, "--genesis"));
     let dir = PathBuf::from(need(args, "--dir"));
     let id = GenesisFile::load(&genesis_file).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).unwrap_or_else(|e| die(e));
-    let (key, own) = (update::release_key(), env!("CARGO_PKG_VERSION"));
+    let (keys, own) = (update::release_keys(), env!("CARGO_PKG_VERSION"));
     let transport = net::Transport::new(wallet_transport_args(args));
     let peers = accepted_peers(&transport, flags(args, "--peer"));
     let rt = runtime();
     match args.first().map(String::as_str) {
-        Some("check") => match rt.block_on(update::check(&transport, &peers, &dir, &id, own, &key)) {
+        Some("check") => match rt.block_on(update::check(&transport, &peers, &dir, &id, own, &keys)) {
             Ok(Some(m)) => println!("[update] offered {}", m.version),
             Ok(None) => println!("[update] none"),
             Err(e) => die(e),
         },
         Some("download") => {
-            let m = update::saved_offer(&dir, &id, own, &key).unwrap_or_else(|| die("there is no update to download"));
-            if m.full {
-                die("this update needs the full download from latensnetwork.com");
-            }
-            rt.block_on(update::download(&transport, &peers, &dir, &m, &genesis_file)).unwrap_or_else(|e| die(e));
+            let m = update::saved_offer(&dir, &id, own, &keys).unwrap_or_else(|| die("there is no update to download"));
+            rt.block_on(update::download(&transport, &peers, &dir, &managed_tor::exe_dir(), &m, &genesis_file)).unwrap_or_else(|e| die(e));
             println!("[update] ready {}", m.version);
         }
         _ => usage(),
