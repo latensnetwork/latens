@@ -1,5 +1,5 @@
-//! Latens: an EXPERIMENTAL shielded-payment chain. Not audited. Not production-ready.
-//! See README.md for what still blocks a real launch.
+//! Latens: a private-payments chain (node and wallet). Mainnet Beta, live since December 2, 2026.
+//! NOT independently audited yet: see README.md and ROADMAP.md for what is still open.
 
 mod ai;
 mod blocklog;
