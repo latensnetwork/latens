@@ -1,3 +1,15 @@
 # Byte-exact files: never change line endings (the genesis hash must match on every computer).
 network-mainnet/** -text
 *.json -text
+# Build scripts must keep Unix line endings on GitHub's Windows computers; files for Windows users keep theirs.
+*.sh text eol=lf
+*.env text eol=lf
+*.py text eol=lf
+*.command text eol=lf
+*.pub text eol=lf
+docs/release-signing/allowed_signers text eol=lf
+LICENSE-* text eol=lf
+COPYRIGHT text eol=lf
+packaging/README-FIRST.txt text eol=lf
+packaging/README-FIRST-windows.txt -text
+*.bat -text

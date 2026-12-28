@@ -1,6 +1,6 @@
 #!/bin/bash
 # Double-click in Finder. First time: right-click > Open (the app is not Apple-signed).
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 xattr -dr com.apple.quarantine . 2>/dev/null   # let the bundled tor, i2pd, yggstack + latens run
 chmod +x latens tor-*/tor/tor tor-*/tor/pluggable_transports/* i2p/i2pd yggdrasil/yggstack-* 2>/dev/null
 # macOS kills a bundled program whose code signature does not check out ("Killed: 9" / SIGKILL), which showed up

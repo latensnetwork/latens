@@ -10,6 +10,28 @@ included in this folder and start and stop by themselves. Nothing is
 installed on your computer; everything stays inside this folder.
 
 
+CHECK YOUR DOWNLOAD FIRST (two minutes, before you start anything)
+------------------------------------------------------------------------
+This makes sure that the zip you got is the one that was published, and that
+nobody swapped it on the way.
+
+1. Only download from  https://github.com/latensnetwork/latens/releases . If a
+   friend sent you the zip, check it the same way.
+2. On that page, open  SHA256SUMS.txt . It has one line per zip: a long code,
+   then the name of the zip.
+3. Work out the code of the zip you have. Open a terminal in the folder where
+   the zip is (not in this one) and type:
+     macOS   : shasum -a 256 Latens-v*-macos.zip
+     Linux   : sha256sum Latens-v*-linux-x64.zip
+4. Compare the two codes. They must be exactly the same, from the first
+   character to the last. If they differ, delete the zip and this folder, do
+   not start anything, and tell support@latensnetwork.com .
+
+Want to go further? docs/VERIFY.md on the same site shows how to check the
+signature on that list, and GitHub's own record of how the zip was built.
+Nobody from Latens will ever ask for your 24 words or your wallet file.
+
+
 JOINING (a friend sent you this, or you downloaded the wallet yourself)
 ------------------------------------------------------------------------
 Don't have any LTNS yet? Get some at https://buy.latensnetwork.com/ (pay
@@ -57,9 +79,7 @@ If one network doesn't work, the other still does; Network status shows which.
 
 Windows: I2P shows a small "i2pd" icon in the notification area while
 Latens runs. Leave it alone; it closes when Latens closes.
-Apple Silicon Macs: I2P needs Rosetta 2 (i2pd only publishes an Intel Mac
-build). If macOS offers to install Rosetta, say yes; without it Latens
-simply uses Yggdrasil and Tor.
+Macs: I2P is included for Apple Silicon and for Intel, so Rosetta is not needed.
 
 
 HOSTING (the person who runs the network)
@@ -83,10 +103,13 @@ double-signing, and the network jails the validator for it.
 WHAT IS IN HERE
 ---------------
 latens / latens.exe   the Latens program
-tor*/                   the official Tor Expert Bundle 16.0.1 (torproject.org)
+tor*/                   the official Tor Expert Bundle 16.0.4 (torproject.org)
 i2p/                    i2pd 3.0.0, the I2P router (i2pd.website)
 yggdrasil/              yggstack 1.0.6, Yggdrasil without admin rights
                         (github.com/yggdrasil-network/yggstack)
 network/                which network to join (public, safe to share)
 latens-data/           created on first run: your wallet, chain cache, and
                         the Tor / I2P / Yggdrasil state
+
+
+Developed by Ghost 👻

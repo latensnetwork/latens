@@ -1,4 +1,4 @@
-LATENS  -  a private-payments network (Mainnet Beta)  -  Windows package
+﻿LATENS  -  a private-payments network (Mainnet Beta)  -  Windows package
 =================================================================
 MAINNET BETA. This is the real network: LTNS has real value once you buy or
 receive it. The software has NOT been independently audited yet -- only
@@ -12,6 +12,28 @@ everything stays inside this folder.
 This Windows package connects over Tor only. The macOS and Linux downloads
 also use I2P; the Windows one leaves it out because Windows antivirus
 programs flag the I2P program. Payments and your wallet work the same.
+
+
+CHECK YOUR DOWNLOAD FIRST (two minutes, before you start anything)
+------------------------------------------------------------------------
+This makes sure that the zip you got is the one that was published, and that
+nobody swapped it on the way.
+
+1. Only download from  https://github.com/latensnetwork/latens/releases . If a
+   friend sent you the zip, check it the same way.
+2. On that page, open  SHA256SUMS.txt . It has one line per zip: a long code,
+   then the name of the zip.
+3. Work out the code of the zip you have. Open the folder where the zip is
+   (not this one), click the address bar at the top, type  cmd  and press
+   Enter. In the black window type this, with the name of your zip:
+     certutil -hashfile Latens-vX.Y.Z-windows-x64.zip SHA256
+4. Compare the two codes. They must be exactly the same, from the first
+   character to the last. If they differ, delete the zip and this folder, do
+   not start anything, and tell support@latensnetwork.com .
+
+Want to go further? docs/VERIFY.md on the same site shows how to check the
+signature on that list, and GitHub's own record of how the zip was built.
+Nobody from Latens will ever ask for your 24 words or your wallet file.
 
 
 JOINING (a friend sent you this, or you downloaded the wallet yourself)
@@ -70,7 +92,10 @@ Hosting is done from the macOS or Linux download (it also needs Yggdrasil).
 WHAT IS IN HERE
 ---------------
 latens / latens.exe   the Latens program
-tor*/                   the official Tor Expert Bundle 16.0.1 (torproject.org)
+tor*/                   the official Tor Expert Bundle 16.0.4 (torproject.org)
 network/                which network to join (public, safe to share)
 latens-data/           created on first run: your wallet, chain cache, and
                         the Tor state
+
+
+Developed by Ghost 👻
