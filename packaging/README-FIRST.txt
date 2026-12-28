@@ -1,4 +1,4 @@
-LATENS v0.9.5  -  a private-payments network (Mainnet Beta)
+LATENS  -  a private-payments network (Mainnet Beta)
 =================================================================
 MAINNET BETA. This is the real network: LTNS has real value once you buy or
 receive it. The software has NOT been independently audited yet -- only
