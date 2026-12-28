@@ -7,14 +7,16 @@ The wallet downloads are zip files that include other programs (Tor and, on macO
 | Part | Where it comes from |
 |---|---|
 | `latens` (the wallet and node) | This repository. Built from the source here. |
-| Tor | The Tor Expert Bundle from torproject.org (version 16.0.1). |
-| i2pd (macOS and Linux only) | i2pd 3.0.0 from github.com/PurpleI2P/i2pd. The Linux one is built from source in the build workflow. |
+| Tor | The Tor Expert Bundle from torproject.org (version 16.0.4, with tor 0.4.9.18). |
+| i2pd (macOS and Linux only) | i2pd 3.0.0 from github.com/PurpleI2P/i2pd. Built from source in the build workflow; the macOS one is built for Apple Silicon and Intel, with OpenSSL and Boost built in. |
 | yggstack (macOS and Linux only) | yggstack 1.0.6 from github.com/yggdrasil-network/yggstack. Only used when you host a network node, not by the wallet. |
 | `network/` | The mainnet `genesis.json` and a list of public node addresses. No keys or secrets. |
 
 The Windows download is Tor only: it has no i2pd and no yggstack.
 
-The Windows and Linux zips are built by GitHub Actions from the public workflow in `.github/workflows/build-wallets.yml`. Every build also publishes `third-party-*.txt`, which lists the SHA-256 of each program downloaded from another project. The macOS zip is put together by hand on the maintainer's Mac, so it has no build record on GitHub.
+From v0.9.12 on, all three zips, including the macOS one, are built by GitHub Actions from the public workflow in `.github/workflows/build-wallets.yml`. Up to v0.9.11 the macOS zip was put together by hand on the maintainer's Mac, so those older macOS zips have no build record on GitHub. Every build also publishes `third-party-*.txt`, which lists the SHA-256 of each program or source archive taken from another project.
+
+The build stops if a program or text of ours contains a folder name of the computer that built it, if a zip has a file that is not on a fixed list, or if anything in it looks like a key or a wallet.
 
 ## 2. Check the signed checksums
 
@@ -57,18 +59,32 @@ certutil -hashfile Latens-vX.Y.Z-windows-x64.zip SHA256
 Compare the result with the line for your file in the signed `SHA256SUMS.txt` of the same release
 (https://github.com/latensnetwork/latens/releases). Every release has its own list.
 
-## 4. Build it yourself
+## 4. Check that GitHub built it
+
+For each zip GitHub keeps a signed record (an attestation) that says which repository, workflow and commit it was built from. This does not depend on the maintainer's signing key. You need the GitHub command line program (https://cli.github.com), signed in to any GitHub account:
+
+```
+gh attestation verify Latens-vX.Y.Z-macos.zip --repo latensnetwork/latens --signer-workflow latensnetwork/latens/.github/workflows/build-wallets.yml --source-ref refs/heads/main
+```
+
+Use the name of your own zip. It should end with `Verification succeeded!`. The macOS zip has a record from v0.9.12 on; for an older macOS zip this check fails, which is expected.
+
+The record proves where the zip was built, not that the code is free of mistakes.
+
+## 5. Build it yourself
 
 If you would rather not run our zip at all, build the program from source. You need Rust (https://rustup.rs).
 
 ```
 git clone https://github.com/latensnetwork/latens
 cd latens
-cargo build --release --locked
+bash packaging/cargo_release.sh
 ./target/release/latens genesis-check --genesis network-mainnet/genesis.json
 ```
 
-The last command must print:
+(`packaging/cargo_release.sh` is `cargo build --release --locked`, with your own folder names kept out of the program.)
+
+The output of the last command must include:
 
 ```
 chain_id latens-mainnet-beta-1
@@ -79,15 +95,27 @@ The fingerprint identifies the zero-knowledge circuit. If it matches, the progra
 
 ## Programs we bundle from other projects
 
-The Windows and Linux zips include programs made by other projects: Tor, and on Linux also yggstack and i2pd. The build downloads each one and, from the next release on, stops if its SHA-256 does not match a value written down in the build file (`.github/workflows/build-wallets.yml`). Which version, and where the value comes from:
+The zips include programs made by other projects: Tor and, on macOS and Linux, also yggstack and i2pd. The build checks the SHA-256 of each download against a value written down in `packaging/pins.env` before it unpacks, compiles or starts anything, and stops if one does not match. Which version, and where the value comes from:
 
 | Program | Version | Where the pinned value comes from |
 |---|---|---|
-| Tor expert bundle (Linux, Windows) | 16.0.1 | Matches the Tor Project's published `sha256sums-signed-build.txt` for that version |
-| yggstack (Linux) | 1.0.6 | First seen by our build on 2026-12-06; the project publishes no signed checksum |
-| i2pd source (Linux) | 3.0.0 | First seen by our build on 2026-12-06 (GitHub's tag archive); no signed checksum published |
+| Tor expert bundle (Linux, Windows, macOS for both CPU types) | 16.0.4 | The Tor Project's published `sha256sums-signed-build.txt` for that version |
+| yggstack (Linux, macOS for both CPU types) | 1.0.6 | First seen on 2026-12-06 (Linux) and 2026-12-28 (macOS); the project publishes no signed checksum |
+| i2pd source (Linux, macOS) | 3.0.0 | First seen by our build on 2026-12-06 (GitHub's tag archive); no signed checksum published |
+| OpenSSL source (inside the macOS i2pd) | 3.5.10 | Matches the `.sha256` file on the OpenSSL release page |
+| Boost source (inside the macOS i2pd) | 1.90.0 | Matches the checksum file on the Boost release page |
 
-So for Tor the value was checked against the publisher. For yggstack and i2pd it only proves that the file has not changed since we first saw it. The macOS zip is built on a Mac and is not covered by this check yet.
+So for Tor the value was checked against the publisher's list. For yggstack and i2pd it only proves that the file has not changed since we first saw it. For OpenSSL and Boost the checksum sits next to the file it describes, so it does not protect against a changed release page. The Linux i2pd uses the OpenSSL and Boost packages of Ubuntu, which Ubuntu signs.
+
+yggstack contains folder names of its own project's build computer (`/home/runner/...`). The build lists these and leaves the file as published.
+
+If a macOS program from another project has no valid signature for Apple Silicon, the build adds a local ("ad-hoc") one. That changes the file, so its new SHA-256 is written in `third-party-macos.txt` as well.
+
+## Backup release key (reserved, NOT ACTIVE)
+
+This section is reserved for a second signing key, to be used only if the main one is lost or stolen. **There is no active backup key today.** It becomes active only when its public key is in this repository, in `docs/release-signing/`, and its fingerprint is written here. Until then, treat anything signed with a "backup" or "new" Latens key as fake, whoever sends it.
+
+Fingerprint: none yet.
 
 ## What this does not give you yet
 
