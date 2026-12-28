@@ -548,6 +548,17 @@ fn updates_for(nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> O
     })
 }
 
+/// The release keys for the app's About text.
+fn release_key_lines(data: &Path, genesis: &Path) -> Vec<String> {
+    use crate::update as up;
+    let keys = up::release_keys();
+    let id = crate::genesis::GenesisFile::load(genesis).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).unwrap_or_default();
+    let revoked = keys.trust(&up::dir_in(data), &id).main_revoked;
+    let mut v = vec![format!("{}{}", up::fingerprint(&keys.main), if revoked { " (REVOKED: no longer trusted)" } else { "" })];
+    v.extend(keys.backup.map(|b| format!("{} (backup)", up::fingerprint(&b))));
+    v
+}
+
 /// The wallet app (ui.rs): opens in the browser, runs until the user quits.
 fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], addr: String, host_machine: bool, args: &[String], pass: &Option<String>) {
     let mut tb = [0u8; 16];
@@ -593,6 +604,7 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
         }),
         open_browser: !args.iter().any(|a| a == "--no-browser") && std::env::var_os("LATENS_NO_BROWSER").is_none(),
         updates,
+        release_keys: release_key_lines(data, genesis),
     };
     if let Err(e) = crate::ui::run(cfg) {
         eprintln!("could not start the wallet app ({e}); use `latens quickstart --text` for the text menu");

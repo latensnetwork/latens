@@ -58,6 +58,8 @@ pub struct Config {
     pub open_browser: bool,
     /// Wallet updates; None on the host's own machine.
     pub updates: Option<Updates>,
+    /// Fingerprints of the release keys built into this program (About text).
+    pub release_keys: Vec<String>,
 }
 
 /// See update.rs. `check` and `download` take a while; the app calls them on their own threads.
@@ -456,7 +458,7 @@ fn state_json(sh: &Shared) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"address\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
+        "{{\"address\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"release_keys\":[{}],\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
         jstr(&sh.cfg.address),
         sh.cfg.host_machine,
         nets_json,
@@ -466,6 +468,7 @@ fn state_json(sh: &Shared) -> String {
         st.job.ok,
         jstr(&st.job.message),
         env!("CARGO_PKG_VERSION"),
+        sh.cfg.release_keys.iter().map(|k| jstr(k)).collect::<Vec<_>>().join(","),
         upd_json(sh, &st.upd),
         st.ai.running,
         st.ai.ok,
@@ -1073,6 +1076,7 @@ mod rt1_poc {
             networks: Box::new(Vec::new),
             on_quit: Box::new(|| {}),
             updates: None,
+            release_keys: vec!["SHA256:test".into()],
             open_browser: false,
         };
         Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), port })
@@ -1143,6 +1147,13 @@ mod rt1_poc {
         assert!(!p.contains("Access-Control-Allow"), "{p}");
         let page = req(&sh, &l, format!("GET /?t=wrong HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert!(page.starts_with("HTTP/1.1 403") && !page.contains(TOKEN));
+        // About text: the keys come from the program, the warning is part of the page
+        let st = req(&sh, &l, format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\n\r\n"));
+        let v: serde_json::Value = serde_json::from_str(st.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!((v["release_keys"][0].as_str(), v["version"].as_str()), (Some("SHA256:test"), Some(env!("CARGO_PKG_VERSION"))));
+        for text in ["A fake copy can show this too. Check your download before the first start: latensnetwork.com", "Developed by Ghost 👻", "https://github.com/latensnetwork/latens"] {
+            assert!(PAGE.contains(text), "{text}");
+        }
         let big = format!("POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\nContent-Length: 999999\r\n\r\n");
         assert_eq!(req(&sh, &l, big), "", "oversize body: connection dropped");
         let ok = req(&sh, &l, format!("GET /?t={TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
