@@ -27,7 +27,7 @@ pub struct Aux {
     pub path: String,
 }
 
-/// Is `path` one of the bundled Tor files of `platform`'s package? (Layouts: packaging/make_packages.sh
+/// Is `path` one of the bundled Tor files of `platform`'s package? (Layouts: packaging/assemble.sh
 /// and the Tor Expert Bundle.) Everything not listed here is refused.
 pub fn allowed(platform: &str, path: &str) -> bool {
     let plain = path.len() <= 100

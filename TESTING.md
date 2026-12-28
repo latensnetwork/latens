@@ -5,10 +5,10 @@ page was run by the project itself. No outside party has checked it. Nothing her
 promise that the software is free of bugs; it is a record of what was done, so you can
 judge it and repeat it.
 
-Last updated: December 28, 2026 (current version: v0.9.11).
+Last updated: December 28, 2026 (current version: v0.9.12).
 
 The results below are from the version and date given with each one, mostly v0.9.6. They have not
-all been repeated on v0.9.11, which has 151 automated tests. On Windows, v0.9.11 was tested by hand
+all been repeated on v0.9.12, which has 171 automated tests. On Windows, v0.9.11 was tested by hand
 with an existing wallet only: creating a new wallet, sending, and the Update button have not been
 tested there yet.
 

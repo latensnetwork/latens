@@ -38,6 +38,8 @@ mkdir -p "$OUT"; W=$(mktemp -d); echo "(working in $W)"; GID=""; FILES=""; AUX="
 tor_files() { # $1 = package folder, $2 = system
   local lib='tor/lib[^/]*\.so(\.[0-9.]+)?' x='' pre=''
   case $2 in windows-x64) lib='tor/[^/]*\.dll|tor/tor-gencert\.exe'; x='\.exe';; macos) lib='tor/lib[^/]*\.dylib'; pre='tor-(aarch64|x86_64)/';; esac
+  # (no match is fine)
+  # shellcheck disable=SC2015
   (cd "$1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | grep -E "^$pre(tor/tor$x|$lib|tor/pluggable_transports/((lyrebird|conjure-client)$x|pt_config\.json)|data/geoip6?)\$" || true)
 }
 program_in() { find "$1" -maxdepth 2 -type f \( -name latens -o -name latens.exe \) | head -1; }

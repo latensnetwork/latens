@@ -17,7 +17,7 @@ Never send your recovery phrase, wallet file or passphrase. We never ask for the
 
 ## Supported versions
 
-Only the newest version is supported. For mainnet that is v0.9.11 today. Please check that the
+Only the newest version is supported. For mainnet that is v0.9.12 today. Please check that the
 problem is still there in the newest version.
 
 ## Bug bounty

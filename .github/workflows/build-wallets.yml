@@ -37,6 +37,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: A release needs the backup release key built in
+        if: ${{ !inputs.dry_run }}
+        run: test -s docs/release-signing/latens-release-backup.pub || { echo "STOP: docs/release-signing/latens-release-backup.pub is missing"; exit 1; }
       - name: Genesis is the mainnet one
         run: |
           . packaging/pins.env

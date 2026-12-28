@@ -1,4 +1,4 @@
-# Latens v0.9.11 (Mainnet Beta, unaudited)
+# Latens v0.9.12 (Mainnet Beta, unaudited)
 
 Developed by Ghost 👻
 
@@ -33,8 +33,8 @@ Found a security problem? See [SECURITY.md](SECURITY.md). What comes next: [ROAD
 
 ## Easiest way to try it (no Tor/I2P knowledge needed)
 
-Release packages are named `Latens-v0.9.11-<os>.zip`. The macOS and Linux ones bundle all three
-overlay networks: the official Tor Expert Bundle 16.0.1, the i2pd 3.0.0 I2P router, and
+Release packages are named `Latens-v0.9.12-<os>.zip`. The macOS and Linux ones bundle all three
+overlay networks: the official Tor Expert Bundle 16.0.4, the i2pd 3.0.0 I2P router, and
 yggstack 1.0.6 (userspace Yggdrasil, no admin rights or TUN device; used for hosting, not by the
 wallet). **The Windows package is Tor only** since v0.9.6, because Windows antivirus programs flag
 the I2P program. Unzip, start **Start Latens**, and `latens quickstart` starts the bundled networks
@@ -61,10 +61,10 @@ The Windows and Linux packages are built by `.github/workflows/build-wallets.yml
 ## Updating (from v0.9.11 on)
 
 The wallet app tells you when a new version is out and updates with one click. It asks the nodes it already
-syncs with (over I2P/Tor, no website), accepts only a program signed with the Latens release key
+syncs with (over I2P/Tor, no website), accepts only a program signed with a Latens release key
 (`docs/release-signing/`) for this network and newer than the running one, and changes nothing until you press
-Update. Only the program file is replaced; `latens-data/` is not touched and the old program is kept as
-`latens.old`. A node can at most hide an update from you. To stop the automatic check, create an empty file
+Update. Only the program file and, since v0.9.12, the bundled Tor files are replaced, together or not at all;
+`latens-data/` is not touched and the old program is kept as `latens.old`. A node can at most hide an update from you. To stop the automatic check, create an empty file
 `latens-data/no-update-check`. How it works: `src/update.rs`. Versions before v0.9.11 must be replaced by hand
 once: unzip the new version and copy your `latens-data` folder into it.
 
@@ -81,7 +81,7 @@ What was tested, how, and what has *not* been done yet: [TESTING.md](TESTING.md)
 
 How to check the downloads (signed checksums, what is inside each zip, building it yourself): [docs/VERIFY.md](docs/VERIFY.md).
 
-v0.9.11 builds with `cargo build --release`, and `cargo test --release` runs 151 tests (one sends real
+v0.9.12 builds with `cargo build --release`, and `cargo test --release` runs 171 tests (one sends real
 LAN multicast, so it fails where that is blocked). The circuit fingerprint is `3c965283...dd33` (Nov 25, 2026: note tree depth 32; was `ffbeabd2...2f3c`).
 See CHANGES-RENAME.md. A live devnet run exercised every tier. Every node and wallet derives the Halo2 parameters and keys at startup (a few seconds) and
 prints a circuit fingerprint; all honest nodes print the same one. On Linux the Bluetooth build compiles libdbus from source

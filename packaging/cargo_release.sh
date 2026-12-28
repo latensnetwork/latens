@@ -6,7 +6,7 @@
 # Flags already in RUSTFLAGS (Windows: +crt-static) are kept.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ -n "${LATENS_REHEARSAL_UPDATE_KEY:-}" ]; then echo "STOP: LATENS_REHEARSAL_UPDATE_KEY is set; not a release build"; exit 1; fi
+if [ -n "${LATENS_REHEARSAL_UPDATE_KEY+x}${LATENS_REHEARSAL_BACKUP_KEY+x}" ]; then echo "STOP: a LATENS_REHEARSAL_... key is set; not a release build"; exit 1; fi
 native() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
 flags=(); if [ -n "${RUSTFLAGS:-}" ]; then read -r -a flags <<< "$RUSTFLAGS"; fi
 cmap=""

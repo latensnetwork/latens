@@ -4,7 +4,7 @@ No dates are promised. Each step ships when it is ready.
 
 ## Live now
 
-- **Mainnet Beta, v0.9.11.** Live since December 2, 2026. It has not been independently audited,
+- **Mainnet Beta, v0.9.12.** Live since December 2, 2026. It has not been independently audited,
   and one operator runs all three validators. Open limits are listed in the
   [README](README.md#what-remains-before-leaving-beta).
 
