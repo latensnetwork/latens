@@ -46,18 +46,27 @@ fn me() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("latens"))
 }
 
+/// Asks one question. If the keyboard is gone (input closed or at its end), there will never be an
+/// answer: stop, instead of asking forever or taking silence for a yes.
 fn prompt(q: &str) -> String {
     print!("{q}");
     let _ = io::stdout().flush();
-    let mut s = String::new();
-    let _ = io::stdin().lock().read_line(&mut s);
-    s.trim().to_string()
+    match crate::keystore::read_answer(&mut io::stdin().lock()) {
+        Some(s) => s,
+        None => {
+            eprintln!("\n{}", crate::keystore::INPUT_ENDED);
+            mn::kill_all();
+            std::process::exit(1)
+        }
+    }
 }
 
 fn fail(msg: &str) -> ! {
     eprintln!("\n{msg}");
     mn::kill_all();
-    prompt("\nPress Enter to close.");
+    print!("\nPress Enter to close.");
+    let _ = io::stdout().flush();
+    let _ = io::stdin().lock().read_line(&mut String::new());
     std::process::exit(1)
 }
 
@@ -120,6 +129,7 @@ fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
                 None
             }
         },
+        Err(e) if e == crate::keystore::INPUT_ENDED => fail(&e),
         Err(e) => {
             println!("{e} Continuing without a passphrase.");
             None
