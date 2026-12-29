@@ -4,7 +4,15 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 PLATFORM=$1; ZIP=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
-W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; cd "$W"; unzip -q "$ZIP"; cd Latens
+# Windows cannot delete the folder a program is in, and a failed clean-up must not fail the test.
+W=$(mktemp -d); trap 'cd /; rm -rf "$W" || true' EXIT; cd "$W"
+# GitHub's Windows computers have no unzip. Python can unpack too, but it does not restore Linux/macOS permissions.
+if command -v unzip >/dev/null; then unzip -q "$ZIP"
+elif [ "$PLATFORM" = windows-x64 ]; then
+  PY=python3; command -v python3 >/dev/null || PY=python
+  "$PY" -I -m zipfile -e "$ZIP" .
+else echo "STOP: unzip is missing"; exit 1; fi
+cd Latens
 case "$PLATFORM" in
   linux-x64) TOR=tor/tor; I2PD=i2p/i2pd; YGG=yggdrasil/yggstack; bash "$HERE/check_program.sh" ./latens ;;
   windows-x64) TOR=tor/tor.exe; I2PD=""; YGG=""; bash "$HERE/check_program.sh" ./latens.exe ;;

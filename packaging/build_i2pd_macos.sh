@@ -36,9 +36,11 @@ for CPU in "$@"; do
   tar -xzf "$W/boost.tar.gz" -C boost --strip-components=1
   for d in boost/libs/*/include boost/libs/numeric/*/include; do if [ -d "$d" ]; then cp -R "$d/." boost/include/; fi; done
 
+  # The OpenSSL target already sets the CPU type, and Configure would read "arm64" as a second target name.
+  SSL_FLAGS=(); [ "$CPU" = linux-test ] || SSL_FLAGS=("-mmacosx-version-min=$MACOS_MIN")
   cd "$B/openssl"
   ./Configure "$SSL_TARGET" no-shared no-tests no-docs no-module no-apps no-autoload-config \
-    --prefix=/opt/openssl --openssldir=/opt/openssl/ssl ${FLAGS[@]+"${FLAGS[@]}"} > configure.log
+    --prefix=/opt/openssl --openssldir=/opt/openssl/ssl ${SSL_FLAGS[@]+"${SSL_FLAGS[@]}"} > configure.log
   make -j"$JOBS" build_libs > build.log 2>&1 || { tail -40 build.log; exit 1; }
 
   cd "$B/i2pd"
