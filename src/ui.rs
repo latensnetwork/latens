@@ -1089,7 +1089,8 @@ mod rt1_poc {
         assert_eq!(req(&sh, &l, big), "", "oversize body: connection dropped");
         // a reference that is also a wallet command never gets past the app
         for r in ["move-all", "send", "claim", "balance", "--to", "-x"] {
-            let body = format!("to={}&amount=1&fee=0.1&ref={r}", "ab".repeat(64));
+            let to = "faa12d6ec721bea2ac519475bb312941e59c68c5ec6e367ff1ccf39046447a18ed225e095a3bca7534cfd5aece657d9d2c8493eeea8491657fe0b060729eaf14";
+            let body = format!("to={to}&amount=1&fee=0.1&ref={r}");
             let post = format!("POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             let a = req(&sh, &l, post);
             assert!(a.starts_with("HTTP/1.1 400") && a.contains("The reference can have"), "{r}: {a}");
