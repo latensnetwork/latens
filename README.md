@@ -21,7 +21,7 @@ proofs by knowing setup randomness, because there is none. The Groth16/BN254 bac
 - Website: https://latensnetwork.com (including `buy.latensnetwork.com`)
 - Code and downloads: https://github.com/latensnetwork
 - Telegram: https://t.me/Latenscom
-- Discord: https://discord.gg/urV27uVMx
+- Discord: https://discord.gg/2N8gCSEm7n
 - Email: support@latensnetwork.com
 
 We do not check any other copy. Wherever you got a download, always verify its hash and signature
