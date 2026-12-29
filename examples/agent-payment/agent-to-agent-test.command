@@ -21,7 +21,21 @@ if [ ! -f agent-b.dat ]; then
   echo "== Making agent B's wallet"
   ./latens keygen wallet --out agent-b.dat >/dev/null && chmod 600 agent-b.dat
 fi
-echo "Agent B address: $(python3 agent_payment.py address --wallet agent-b.dat 2>/dev/null | cut -c1-16)..."
+A_ADDR="$(python3 "$HOME/LatensAgent/agent_payment.py" address 2>/dev/null)"
+B_ADDR="$(python3 agent_payment.py address --wallet agent-b.dat 2>/dev/null)"
+echo "Agent B address: ${B_ADDR:0:16}..."
+# Each agent may only pay addresses its owner approved. This test never edits those files for you.
+approved() { python3 -c '
+import json, sys
+try: c = json.load(open(sys.argv[1]))
+except Exception: c = {}
+sys.exit(0 if c.get("allow_any_payee") is True or sys.argv[2].lower() in [str(p).lower() for p in c.get("payees", [])] else 1)' "$1" "$2"; }
+READY=1
+approved "$HOME/LatensAgent/agent_payment.conf" "$B_ADDR" || { READY=0
+  echo "Add this address (agent B) to \"payees\" in $HOME/LatensAgent/agent_payment.conf:"; echo "  $B_ADDR"; }
+approved "$PWD/agent_payment.conf" "$A_ADDR" || { READY=0
+  echo "Add this address (agent A) to \"payees\" in $PWD/agent_payment.conf:"; echo "  $A_ADDR"; }
+[ "$READY" = 1 ] || { echo "STOP: do that, then run this again."; exit 1; }
 
 echo; echo "== Round 1: B asks A for 0.3 LTNS"
 B_OUT=$(python3 agent_payment.py invoice --wallet agent-b.dat --amount 0.3 --label "test round 1 $RUN" 2>/dev/null)

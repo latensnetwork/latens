@@ -1,8 +1,34 @@
 # agent_payment.py: test results
 
-Tested 2026-12-08 on Latens Mainnet Beta (unaudited), macOS, latens v0.9.6, over Tor. Everything below can be checked: the transaction IDs are public.
+## Current version (2026-12-29): stricter checks and safer limits
 
-## Live mainnet tests
+**Not yet tested on mainnet, on macOS or over Tor.** What was done, on Linux with Python 3.13:
+
+| Test | Result |
+|---|---|
+| `tests/test_agent_payment.py`: a stand-in for the Latens program that records every command line; no network, no real wallet | 36 of 36 pass (without FastAPI installed: 28 pass, 8 skipped) |
+| The same tests written first and run against the previous version | Most failed, as expected. With a daily limit of 50 LTNS it accepted 8 payments of 10 LTNS; the current version accepts 4 and refuses the rest |
+| The lock test, run on a copy of the script with the lock taken out | Fails, as it should |
+| The real Latens program (v0.9.11, and a development build of v0.9.12) with throwaway wallets on an offline practice network | `send`, `invoice`, `received`, `balance` and `check` work. The payment was created and stayed in the outbox, because there was no network |
+| `latens_api.py` under a real uvicorn server | Wrong token 401, wrong `Host` 403, `Origin` header 403, oversized request 413 (with and without a stated length), bad address 400, invoice 200 |
+| `install-agent-api.command` and `update-agent-api.command` with stand-ins for `launchctl` and `curl` and a temporary home folder | Both finish; an installed wallet is never replaced; the limits file is not changed by an update |
+| `agent-to-agent-test.command` | Syntax check only; not run with the current version |
+
+What changed after an outside review:
+
+| Finding | Now |
+|---|---|
+| Payment IDs were not checked strictly enough | Stricter checks on payment IDs everywhere, and sending needs Latens v0.9.12 or newer |
+| The daily limit could be passed | Every attempt that may have spent coins counts at its own time. Damaged records or a clock that was set back stop payments. Payments started at the same moment cannot share the same room |
+| Loose defaults (3000 to 5000 LTNS a day, any payee) | 1 LTNS per payment, 50 LTNS a day, and only payees the owner approved |
+| `--config` could replace the owner's limits (found while fixing the above) | It can only make them stricter. The fee is capped at 0.1 LTNS |
+| The API had no limit on request size and did not look at `Origin` (found while fixing the above) | 8 KB limit; requests from web pages are refused |
+
+The earlier reviews below did not find the first two. Where they say that the limits could not be passed, that turned out to be wrong.
+
+## Earlier version: live mainnet tests
+
+Tested 2026-12-08 on Latens Mainnet Beta (unaudited), macOS, latens v0.9.6, over Tor. Everything in this table can be checked: the transaction IDs are public.
 
 | Test | Result |
 |---|---|
@@ -20,7 +46,7 @@ Tested 2026-12-08 on Latens Mainnet Beta (unaudited), macOS, latens v0.9.6, over
 | **Agent to agent, round 2:** A invoices B 0.1 LTNS through its API; B pays with `send --pay`; A checks `/received` | `paid: true`. Tx `a0639ac77eca88bac32e936424e843e761b5e8be8487e33dce099dde905422f8` |
 | Balances after both rounds | A 1.56 → 1.35, B 0.19 → 0.38: exact (an earlier run of the same test before the review fixes also matched: txs `90a2c02d29436fb818a066d586cb41f8f199c015f74dc6c5b4038480de1d437a`, `fef96ace40c8c286fcb420357e23cd380778fe61773100e361b8d044a42ab468`) |
 
-## Independent security review
+## Earlier version: independent security review
 
 Before publishing, a separate reviewer (who had not written the script) tried to break v1. Findings and what was done:
 
@@ -37,7 +63,7 @@ Before publishing, a separate reviewer (who had not written the script) tried to
 
 Every reviewer attack was re-run against v2 with a test double of the CLI; each is now refused or handled. The live tests above were run with v2 where marked.
 
-## Independent security review of the HTTP API
+## Earlier version: independent security review of the HTTP API
 
 A second review, by a reviewer who had not written `latens_api.py`, found nothing critical: no way to send without the token, get past the daily limit, or pay the same ref twice. Findings and fixes:
 
@@ -53,7 +79,7 @@ A second review, by a reviewer who had not written `latens_api.py`, found nothin
 
 Every attack from the review was re-run against the fixed API with a test double of the CLI; each is now refused or handled.
 
-## Independent security review of the agent-to-agent code
+## Earlier version: independent security review of the agent-to-agent code
 
 A third review looked at invoices from the point of view of a dishonest other agent. It found **no way to make a payer overpay or pay twice** (limits, ref checks and the started-record-first rule all apply to invoices). Findings and fixes:
 

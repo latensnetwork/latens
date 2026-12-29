@@ -3,9 +3,9 @@
 latens_api.py - a local REST API so AI agents can pay with Latens over HTTP.
 
 It does NOT call `latens` directly. It calls agent_payment.py (same folder), which already handles the real CLI
-flags (the wallet is `--key`, not `--wallet`), Tor, the passphrase, the per-payment limit, the never-pay-twice
-ledger and the secret-safe logging, and was tested on mainnet. This file adds HTTP, a bearer token and the
-global daily limit.
+flags (the wallet is `--key`, not `--wallet`), Tor, the passphrase, the limits, the approved payees, the
+never-pay-twice ledger and the secret-safe logging. This file adds HTTP and a bearer token. It has no limits of its
+own: agent_payment.conf decides, and nothing sent over HTTP can change it.
 
 Endpoints (all need the header  Authorization: Bearer <token>):
     GET  /balance                 -> {"ok": true, "balance": "1.77", "pending_sends": 0, "online": true, ...}
@@ -26,25 +26,28 @@ address and amount and can never pay twice. A new ref means a new payment. Reusi
 or amount is refused (409).
 
 HTTP status: 200 sent/ok | 202 not confirmed (queued offline, timed out, unknown): do NOT pay again |
-             400 bad request | 401 no/wrong token | 409 ref reused differently | 429 daily limit | 503 busy/unavailable
+             400 bad request, payee not approved, wallet program too old | 401 no/wrong token | 403 not a local program |
+             409 ref reused differently | 413 request too large | 429 daily limit | 503 busy/unavailable/records need a look
 
 Run (from the folder that holds latens and agent_payment.py), ONE worker only:
     python3 -m uvicorn latens_api:app --host 127.0.0.1 --port 8000
 The token is read from LATENS_API_TOKEN, or created once in api_token.txt (owner-only) next to this file.
 """
 import asyncio, json, os, secrets, signal, stat, sys, time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional, Union
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "agent_payment.py"
 WALLET = Path(os.environ.get("LATENS_AGENT_WALLET", HERE / "agent-wallet.dat")).resolve()
-DAILY_LIMIT = Decimal(os.environ.get("LATENS_API_DAILY_LIMIT", "5000"))   # global: every caller, every agent
+LOWER_LIMIT = os.environ.get("LATENS_API_DAILY_LIMIT")   # optional: can only LOWER daily_limit of agent_payment.conf
+MAX_BODY = 8192             # bytes; the largest real request (an invoice) is under 1 KB
+BODY_TIMEOUT = 15           # seconds to receive a request body
 FEE = Decimal("0.01")                                                     # agent_payment.py's default fee
 SEND_TIMEOUT = 200          # agent_payment.py gives the CLI 120 s; this outer limit only catches a hang
 BALANCE_TIMEOUT = 330       # first sync over Tor can take ~5 min
@@ -53,7 +56,10 @@ ALLOWED_HOSTS = {"127.0.0.1:8000", "localhost:8000", "127.0.0.1", "localhost"}
 BUSY_TEXT = "another agent_payment.py run is using this wallet"
 
 sys.path.insert(0, str(HERE))
-import agent_payment as ap   # noqa: E402  (reuses its validation and its ledger for the daily total)
+import agent_payment as ap   # noqa: E402  (reuses its validation, its rules and its ledger)
+
+if LOWER_LIMIT is not None and (ap.finite_decimal(LOWER_LIMIT) is None or ap.finite_decimal(LOWER_LIMIT) < 0):
+    raise SystemExit("LATENS_API_DAILY_LIMIT must be a plain number")
 
 
 def load_token() -> str:
@@ -99,20 +105,60 @@ def amount_text(v) -> Optional[str]:
     if v is None or isinstance(v, bool):
         return None
     txt = repr(v) if isinstance(v, float) else str(v).strip()   # repr keeps 0.1 as "0.1"
-    if not txt.isascii() or not ap.AMOUNT_RE.match(txt) or Decimal(txt) <= 0:
+    if not ap.AMOUNT_RE.fullmatch(txt) or Decimal(txt) <= 0:
         return None
     return txt
 
 
-@app.middleware("http")
-async def guard(request: Request, call_next):
-    # 1) Host allowlist blocks DNS rebinding. 2) The token is checked before the body is even read.
-    if request.headers.get("host", "") not in ALLOWED_HOSTS:
-        return JSONResponse({"ok": False, "error": "forbidden host"}, status_code=403)
-    auth = request.headers.get("authorization", "").encode("utf-8", "replace")
-    if not secrets.compare_digest(auth, AUTH_OK):
-        return JSONResponse({"ok": False, "error": "missing or wrong token"}, status_code=401)
-    return await call_next(request)
+class Guard:
+    """Runs before anything else. 1) The Host list blocks DNS rebinding. 2) Browsers add Origin to requests made by web
+    pages; programs do not: refused. 3) The token is checked before any of the body is read. 4) The body is small."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            return await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            return await send({"type": "websocket.close", "code": 1008})
+        got = {name: [v for k, v in scope["headers"] if k == name] for name in (b"host", b"authorization", b"content-length")}
+        if len(got[b"host"]) != 1 or got[b"host"][0].decode("latin-1") not in ALLOWED_HOSTS:
+            return await deny(403, "forbidden host")(scope, receive, send)
+        if any(k == b"origin" for k, _ in scope["headers"]):
+            return await deny(403, "web pages cannot use this API")(scope, receive, send)
+        if len(got[b"authorization"]) != 1 or not secrets.compare_digest(got[b"authorization"][0], AUTH_OK):
+            return await deny(401, "missing or wrong token")(scope, receive, send)
+        for v in got[b"content-length"]:
+            if not v.isdigit():
+                return await deny(400, "bad Content-Length")(scope, receive, send)
+            if len(v) > 9 or int(v) > MAX_BODY:
+                return await deny(413, "request too large")(scope, receive, send)
+
+        body, more, deadline = b"", True, time.monotonic() + BODY_TIMEOUT
+        while more:
+            try:
+                m = await asyncio.wait_for(receive(), max(0.01, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                return await deny(408, "the request took too long to arrive")(scope, receive, send)
+            if m["type"] != "http.request":
+                return                                           # the caller went away before sending everything
+            body += m.get("body", b"")
+            more = m.get("more_body", False)
+            if len(body) > MAX_BODY:
+                return await deny(413, "request too large")(scope, receive, send)
+        pending = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def replay():
+            return pending.pop() if pending else await receive()
+        await self.app(scope, replay, send)
+
+
+def deny(code: int, msg: str) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": msg}, status_code=code)
+
+
+app.add_middleware(Guard)
 
 
 def bad(msg: str, code: int = 400) -> JSONResponse:
@@ -125,7 +171,8 @@ async def run_script(args, timeout: int, is_send: bool = False) -> tuple:
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(SCRIPT), *args, "--wallet", str(WALLET),
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        cwd=str(HERE), start_new_session=True)
+        cwd=str(HERE), start_new_session=True,
+        env={k: v for k, v in os.environ.items() if k != "LATENS_API_TOKEN"})
     try:
         out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
@@ -155,6 +202,11 @@ def ledger_cfg() -> "ap.Cfg":
     return ap.Cfg(Path(), WALLET, Path(), Path(), "tor", None, None, str(FEE))
 
 
+def read_ledger(cfg) -> "ap.Ledger":
+    with ap.ledger_lock(cfg):
+        return ap.Ledger(cfg)
+
+
 @app.get("/balance")
 async def balance():
     async with wallet_lock:
@@ -171,11 +223,11 @@ async def invoice(req: InvoiceRequest):
     amount_txt = amount_text(req.amount)
     if amount_txt is None:
         return bad("amount must be a plain positive number like 0.5")
-    args = ["invoice", "--amount", amount_txt]
+    args = ["invoice", f"--amount={amount_txt}"]
     if req.label is not None:
         if len(req.label) > 64 or not req.label.isprintable():
             return bad("label: up to 64 printable characters")
-        args += ["--label", req.label]
+        args.append(f"--label={req.label}")               # one argument: a label can never be an option
     code, res = await run_script(args, 60)               # no wallet lock: invoices do not touch the chain or ledger
     if code == 0 and res and res.get("invoice"):
         return JSONResponse({"ok": True, "invoice": res["invoice"], "invoice_id": res.get("invoice_id"),
@@ -189,10 +241,10 @@ async def invoice(req: InvoiceRequest):
 @app.get("/received")
 async def received(invoice: Optional[str] = None):
     """Was this invoice (one this wallet issued) paid? `paid_final` true = deliver. Only one invoice per call."""
-    if invoice is None or not ap.REF_RE.match(invoice) or invoice in ap.ACTIONS:
+    if not ap.valid_ref(invoice):
         return bad("invoice: the invoice_id returned by POST /invoice")
     async with wallet_lock:
-        code, res = await run_script(["received", "--invoice", invoice], BALANCE_TIMEOUT)
+        code, res = await run_script(["received", f"--invoice={invoice}"], BALANCE_TIMEOUT)
     if code == 0 and res:
         for p in res.get("payments") or []:
             if p.get("tx_id"):
@@ -226,33 +278,38 @@ async def send(req: SendRequest):
         if amount_txt is None:
             return bad("amount must be a plain positive number like 0.25 (digits and one dot, no exponent)")
     amount = Decimal(amount_txt)
-    if not ap.ADDR_RE.match(to_address):
+    if not ap.ADDR_RE.fullmatch(to_address):
         return bad("to_address must be a 128-character hex Latens address")
-    if not ap.REF_RE.match(ref) or ref in ap.ACTIONS:
-        return bad("ref: 1-16 letters, digits, . _ - (starting with a letter or digit)")
+    if not ap.valid_ref(ref):
+        return bad("ref: 1-16 letters, digits, . _ - (starting with a letter or digit), and not a word the Latens program "
+                   "uses itself")
     to = to_address.lower()
     req_ref = ref
 
     async with wallet_lock:
         cfg = ledger_cfg()
-        prev = ap.latest_by_ref(cfg).get(req_ref)
-        if prev and prev.get("status") in ap.SPENDING_STATUSES:
-            same_to = prev.get("to", "") == to[:8] + "..." + to[-6:]
-            try:
-                same_amount = Decimal(str(prev.get("amount"))) == amount
-            except InvalidOperation:
-                same_amount = False
-            if not (same_to and same_amount):
+        try:
+            limit = ap.load_rules(HERE / "agent_payment.conf").daily_limit
+            led = read_ledger(cfg)
+            led.check_clock()
+        except (ap.LedgerError, ValueError, OSError) as e:
+            return JSONResponse({"ok": False, "status": "stopped", "error": f"payments are stopped: {e}"}, status_code=503)
+        if LOWER_LIMIT is not None:
+            limit = min(limit, Decimal(LOWER_LIMIT))
+        prev = led.blocking(req_ref)
+        if prev:
+            same_to = prev.to == to[:8] + "..." + to[-6:]
+            if not (same_to and prev.amount == amount):
                 return JSONResponse({"ok": False, "status": "ref_conflict",
                                      "error": f"ref {req_ref} was already used for a different payment "
-                                              f"({prev.get('amount')} to {prev.get('to')}); use a new ref"},
+                                              f"({prev.amount} to {prev.to}); use a new ref"},
                                     status_code=409)
-            if prev.get("status") == "submitted" and prev.get("tx_id"):
-                return JSONResponse({"ok": True, "status": "already_sent", "tx_hash": prev["tx_id"],
+            if prev.status == "submitted" and prev.tx_id:
+                return JSONResponse({"ok": True, "status": "already_sent", "tx_hash": prev.tx_id,
                                      "detail": f"ref {req_ref} was already paid; nothing new was sent"})
-            return JSONResponse({"ok": False, "status": prev.get("status"), "tx_hash": prev.get("tx_id"),
+            return JSONResponse({"ok": False, "status": prev.status, "tx_hash": prev.tx_id,
                                  "detail": f"ref {req_ref} was already started and its outcome is not confirmed "
-                                           f"({prev.get('status')}). Do NOT pay again; check /balance later."},
+                                           f"({prev.status}). Do NOT pay again; check /balance later."},
                                 status_code=202)
 
         if time.time() < hang_until:
@@ -261,22 +318,28 @@ async def send(req: SendRequest):
                                           "minutes so it cannot overlap"},
                                 status_code=503, headers={"Retry-After": str(int(hang_until - time.time()) + 1)})
 
-        spent = ap.spent_last_24h(cfg)
-        if spent + amount + FEE > DAILY_LIMIT:
+        # A quick answer with its own HTTP status. agent_payment.py makes the binding check, under the ledger lock.
+        spent = led.spent_last_24h()
+        if spent + amount + FEE > limit:
             return JSONResponse({"ok": False, "status": "daily_limit",
-                                 "error": f"daily limit {DAILY_LIMIT} LTNS: {spent} already spent in the last 24 h; "
+                                 "error": f"daily limit {limit} LTNS: {spent} already spent in the last 24 h; "
                                           f"this payment ({amount} + fee {FEE}) would go over"},
                                 status_code=429)
 
-        code, res = await run_script(["send", "--to", to, "--amount", amount_txt, "--ref", req_ref], SEND_TIMEOUT, is_send=True)
-        after = ap.latest_by_ref(ledger_cfg()).get(req_ref)
+        code, res = await run_script(["send", f"--to={to}", f"--amount={amount_txt}", f"--ref={req_ref}",
+                                      f"--daily-limit={limit}"], SEND_TIMEOUT, is_send=True)
+        try:
+            after = read_ledger(cfg).blocking(req_ref)
+            started, after_tx = after is not None, after.tx_id if after else None
+        except (ap.LedgerError, OSError):
+            started, after_tx = True, None                       # cannot tell: say "unknown", never "safe to try again"
 
     if res is not None and code in (0, 2, 3, 4):
         status_code = {0: 200, 2: 202, 3: 202, 4: 400}[code]
         return JSONResponse({"ok": code == 0, "tx_hash": res.get("tx_id"), **res}, status_code=status_code)
-    if after and after.get("status") in ap.SPENDING_STATUSES:
+    if started:
         # The payment script crashed or answered oddly AFTER it started: money may have moved.
-        return JSONResponse({"ok": False, "status": "unknown", "tx_hash": after.get("tx_id"),
+        return JSONResponse({"ok": False, "status": "unknown", "tx_hash": after_tx,
                              "detail": "the payment was started but its result is unknown. Do NOT pay again; check "
                                        "/balance later. Retrying the same ref is safe."}, status_code=202)
     if res and BUSY_TEXT in str(res.get("detail", "")):
