@@ -4,6 +4,7 @@
 mod ai;
 mod blocklog;
 mod chain;
+mod claim;
 mod clearnet;
 mod genesis;
 mod keystore;
@@ -84,10 +85,17 @@ fn usage() -> ! {
                                        before the file is written)
   latens wallet-restore --out FILE [--phrase-stdin]
                                        rebuild a wallet file from its 24 words (hidden typing)
-  latens wallet-encrypt --key FILE    protect a wallet key file with a passphrase (asks twice; keeps a plain backup
-                                       until you delete it; commands then ask for the passphrase, or read one line
-                                       from standard input with --passphrase-stdin)
-  latens address --key WALLET_FILE
+  latens wallet-encrypt --key FILE [--remove-plain-backup]
+                                       protect a wallet key file with a passphrase (asks twice; the protected file
+                                       takes the plain one's place, no plain copy is kept; commands then ask for the
+                                       passphrase, or read one line from standard input with --passphrase-stdin).
+                                       --remove-plain-backup: for a file that is already protected, delete the
+                                       FILE.plain-backup an older version left (checks first, then asks)
+  latens address --key WALLET_FILE [--checked]
+                                       Your address (128 hex characters). --checked = the same address with typo
+                                       protection (ltnsm...): this version and newer refuse it if a character is
+                                       wrong; older versions and the buy website can't read it. Everywhere below,
+                                       ADDRESS can be either one
   latens invoice (--key WALLET_FILE | --to ADDRESS) [--amount 5] [--id trade-5|auto]
                                        Prints a payment request: latens:ADDRESS?amount=5&id=trade-5
                                        (the id rides inside the encrypted memo; 1-16 letters/digits . _ -)
@@ -336,7 +344,8 @@ fn main() {
         Some("voucher") => voucher_cli(&args[1..]),
         Some("address") => {
             let k = genesis::load_wallet_keys(Path::new(&need(&args, "--key"))).unwrap_or_else(|e| die(e));
-            println!("{}", k.address().to_hex());
+            let a = k.address();
+            println!("{}", if args.iter().any(|x| x == "--checked") { a.to_checked() } else { a.to_hex() });
         }
         Some("node") => run_node(&args[1..]),
         Some("wallet") => run_wallet(&args[1..]),
@@ -393,7 +402,7 @@ fn voucher_cli(args: &[String]) {
     if sk.verifying_key() != spec.voucher_key {
         die("--key is not the voucher key in this genesis file");
     }
-    let owner = Address::from_hex(&need(args, "--owner")).unwrap_or_else(|| die("bad --owner address"));
+    let owner = Address::parse(&need(args, "--owner")).unwrap_or_else(|e| die(format!("bad --owner address: {e}"))).0;
     let owner_bytes = zk::fr_to_bytes(&owner.owner);
     let mut id = [0u8; 32];
     getrandom::getrandom(&mut id).expect("os randomness");
@@ -425,19 +434,32 @@ fn new_validator_file(path: &Path) -> SigningKey {
 }
 
 /// `latens wallet-encrypt --key FILE`: protect a plain wallet key file with a passphrase (asked twice).
-/// The plain original is kept as FILE.plain-backup until you delete it yourself.
 fn wallet_encrypt(args: &[String]) {
     let key = PathBuf::from(need(args, "--key"));
     let text = std::fs::read_to_string(&key).unwrap_or_else(|e| die(format!("{}: {e}", key.display())));
+    if args.iter().any(|a| a == "--remove-plain-backup") {
+        if !keystore::is_encrypted(&text) {
+            die("this wallet file has no passphrase yet: run wallet-encrypt without --remove-plain-backup first");
+        }
+        let pass = keystore::passphrase_for(&key, &text).unwrap_or_else(|e| die(e));
+        if keystore::plain_leftover(&key).is_none() {
+            println!("No {} here. Nothing to do.", keystore::plain_backup_path(&key).display());
+            return;
+        }
+        if !keystore::offer_leftover_removal(&key, &pass, quickstart::ask) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if keystore::is_encrypted(&text) {
         die("this wallet file already has a passphrase");
     }
     let pass = keystore::prompt_new_passphrase().unwrap_or_else(|e| die(e));
     match keystore::protect_file(&key, &pass) {
-        Ok(backup) => println!(
-            "\nDone. {} now needs your passphrase to open.\nThe plain, unprotected original was kept as {}.\nTest your passphrase (for example `latens address --key {}`), write it down offline, then delete that backup file yourself.",
+        Ok(()) => println!(
+            "\nDone. {} now needs your passphrase to open, and no unprotected copy was kept.\n{}\nTest your passphrase now (for example `latens address --key {}`), and write it down offline.",
             key.display(),
-            backup.display(),
+            keystore::ERASE_NOTE,
             key.display()
         ),
         Err(e) => die(e),
@@ -884,7 +906,7 @@ fn run_wallet(args: &[String]) {
 
     if action == "move-all" {
         // v0.9.8: move every coin to another wallet (e.g. a new recovery-phrase wallet), one tx per 2 notes.
-        let to = Address::from_hex(&need(args, "--to")).unwrap_or_else(|| die("bad --to address"));
+        let to = to_address(&need(args, "--to"));
         if to == w.address() {
             die("--to is this same wallet; nothing was sent");
         }
@@ -950,6 +972,11 @@ fn invoice_flag(args: &[String]) -> Option<wallet::PaymentId> {
     })
 }
 
+/// A `--to` address, in either form.
+fn to_address(s: &str) -> Address {
+    Address::parse(s).unwrap_or_else(|e| die(format!("bad --to address: {e}"))).0
+}
+
 /// Who to pay, how much, and the payment ID: `--pay latens:ADDRESS?amount=..&id=..`, or
 /// `--to ADDRESS --amount X`, plus an optional `--invoice ID`.
 fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
@@ -962,7 +989,7 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
             }
             r.to
         }
-        None => Address::from_hex(&need(args, "--to")).unwrap_or_else(|| die("bad --to address")),
+        None => to_address(&need(args, "--to")),
     };
     let amount = match (req.as_ref().and_then(|r| r.amount), flag(args, "--amount")) {
         (Some(a), None) => a,
@@ -981,7 +1008,7 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
 
 fn invoice_cli(args: &[String]) {
     let to = match flag(args, "--to") {
-        Some(a) => Address::from_hex(&a).unwrap_or_else(|| die("bad --to address")),
+        Some(a) => to_address(&a),
         None => genesis::load_wallet_keys(Path::new(&need(args, "--key"))).unwrap_or_else(|e| die(e)).address(),
     };
     let amount = flag(args, "--amount").map(|a| parse_ltns(&a).filter(|g| *g > 0).unwrap_or_else(|| die("bad --amount")));
@@ -1150,7 +1177,7 @@ fn check_receipt(chain: &Blockchain, args: &[String]) {
     let proof = receipt::PaymentProof::from_text(&text).unwrap_or_else(|| die("that is not a Latens payment proof (it starts with latens-proof1:)"));
     let v = proof.verify(chain).unwrap_or_else(|e| die(e));
     if let Some(a) = flag(args, "--to") {
-        let to = Address::from_hex(&a).unwrap_or_else(|| die("bad --to address"));
+        let to = to_address(&a);
         if zk::fr_to_bytes(&to.owner) != v.owner {
             die("NOT VALID FOR YOU: this receipt is for a payment to a different wallet, not to --to (this wallet)");
         }

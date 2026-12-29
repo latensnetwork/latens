@@ -2,9 +2,10 @@
 //!
 //! A tiny web server that lives inside the program and talks ONLY to this computer
 //! (127.0.0.1). The page it serves shows your balance, lets you send and receive, and shows
-//! whether the program has reached the network. It never talks to a website: the page has no
-//! external scripts, fonts or images, and nothing about your wallet leaves this machine except
-//! through the normal Latens overlay (the same `latens wallet ...` child process the text
+//! whether the program has reached the network. The page never talks to a website (its security
+//! policy forbids it): it has no external scripts, fonts or images, and nothing about your wallet
+//! leaves this machine except when you press the free-claim button (the program then asks the claim
+//! website for a code, through Tor only: claim.rs) and through the normal Latens overlay (the same `latens wallet ...` child process the text
 //! menu uses).
 //!
 //! Safety rules, all enforced here (std only, no new dependencies):
@@ -13,12 +14,13 @@
 //!     header), so another web page or program on this computer cannot drive your wallet;
 //!   * the `Host` header must be this loopback address (blocks DNS-rebinding attacks);
 //!   * only one wallet action runs at a time, so a double click cannot send twice;
-//!   * `send` is validated again here (address is 128 hex chars, amounts are plain decimals)
+//!   * `send` is validated again here (address with its typo check, amounts are plain decimals)
 //!     before it reaches the wallet, and arguments are passed as separate argv entries
 //!     (never through a shell);
 //!   * the page is served with a strict Content-Security-Policy and `no-store`.
 
 use crate::ai;
+use crate::wallet::Address;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
@@ -52,6 +54,10 @@ pub struct Config {
     pub host_machine: bool,
     /// Runs `latens wallet ... <extra args>` and returns (exit ok, stdout+stderr).
     pub wallet: Box<dyn Fn(&[String]) -> (bool, String) + Send + Sync>,
+    /// Gets a free-claim code made for this address (claim.rs: through Tor, or an error for the page).
+    pub claim_code: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    /// An unprotected copy of the wallet key left next to the protected file by an older Latens.
+    pub plain_backup: Option<String>,
     pub networks: Box<dyn Fn() -> Vec<NetStatus> + Send + Sync>,
     /// Called when the user presses Quit (should stop the routers and exit).
     pub on_quit: Box<dyn Fn() + Send + Sync>,
@@ -136,6 +142,7 @@ struct Shared {
     st: Mutex<State>,
     busy: AtomicBool,
     ai_busy: AtomicBool,
+    claim_busy: AtomicBool,
     port: u16,
 }
 
@@ -177,8 +184,9 @@ fn is_zero(s: &str) -> bool {
     s.bytes().all(|b| b == b'0' || b == b'.')
 }
 
-pub fn is_address(s: &str) -> bool {
-    s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit())
+/// Why an address was refused, for the page.
+fn address_problem(e: &str) -> String {
+    format!("Nothing was sent: {e}.")
 }
 
 fn pct_decode(s: &str) -> String {
@@ -299,75 +307,6 @@ pub fn summarize_claim(ok: bool, out: &str) -> (bool, String) {
     }
 }
 
-/// The website that hands out free-claim codes for the one-button claim. Put the real site here
-/// before building the app for release (for example "https://latens.example/"); the
-/// LATENS_CLAIM_URL environment variable overrides it. Empty = the button says claims aren't open.
-pub const DEFAULT_CLAIM_URL: &str = "https://buy.latensnetwork.com/";
-
-/// The claim website, ending in '/', or "" when it is not set (or not a plain https address).
-pub fn claim_url() -> String {
-    let u = std::env::var("LATENS_CLAIM_URL").unwrap_or_else(|_| DEFAULT_CLAIM_URL.to_string());
-    let u = u.trim();
-    if !is_claim_url(u) {
-        return String::new();
-    }
-    if u.ends_with('/') {
-        u.to_string()
-    } else {
-        format!("{u}/")
-    }
-}
-
-/// https:// plus only plain characters (it is written into the page's security policy).
-pub fn is_claim_url(u: &str) -> bool {
-    u.strip_prefix("https://").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest.len() < 200
-            && !rest.starts_with('/')
-            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:/_".contains(&b))
-    })
-}
-
-/// "https://host[:port]" of the claim website, or "".
-fn claim_origin() -> String {
-    let u = claim_url();
-    match u.strip_prefix("https://") {
-        Some(rest) => format!("https://{}", rest.split('/').next().unwrap_or("")),
-        None => String::new(),
-    }
-}
-
-/// Number of zero bits at the start of a hash.
-pub fn leading_zero_bits(d: &[u8]) -> u32 {
-    let mut z = 0;
-    for &b in d {
-        if b == 0 {
-            z += 8;
-        } else {
-            z += b.leading_zeros();
-            break;
-        }
-    }
-    z
-}
-
-/// The claim website's anti-bot puzzle: the smallest nonce such that
-/// sha256("challenge:address:nonce") starts with `bits` zero bits. Tied to this wallet's address,
-/// so a solved puzzle can't be reused for another address.
-pub fn solve_pow(challenge: &str, address: &str, bits: u32) -> u64 {
-    use sha2::{Digest, Sha256};
-    let base = Sha256::new_with_prefix(format!("{challenge}:{address}:").as_bytes());
-    let mut n: u64 = 0;
-    loop {
-        let mut h = base.clone();
-        h.update(n.to_string().as_bytes());
-        if leading_zero_bits(&h.finalize()) >= bits {
-            return n;
-        }
-        n += 1;
-    }
-}
-
 /// A free-claim code: 64 hex (voucher id) ':' 128 hex (signature).
 pub fn is_voucher(s: &str) -> bool {
     match s.split_once(':') {
@@ -458,8 +397,10 @@ fn state_json(sh: &Shared) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"address\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"release_keys\":[{}],\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
+        "{{\"address\":{},\"address_checked\":{},\"plain_backup\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"release_keys\":[{}],\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
         jstr(&sh.cfg.address),
+        jstr(&Address::from_hex(&sh.cfg.address).map(|a| a.to_checked()).unwrap_or_default()),
+        jstr(sh.cfg.plain_backup.as_deref().unwrap_or_default()),
         sh.cfg.host_machine,
         nets_json,
         bal,
@@ -688,14 +629,9 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-         connect-src 'self'{}; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
          Connection: close\r\n\r\n",
-        body.len(),
-        // the one-button claim talks to the official claim website, and to nothing else
-        match claim_origin() {
-            o if o.is_empty() => String::new(),
-            o => format!(" {o}"),
-        }
+        body.len()
     );
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(body.as_bytes());
@@ -743,9 +679,11 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
             let amount = form_value(&r.body, "amount").unwrap_or_default();
             let fee = form_value(&r.body, "fee").unwrap_or_default();
             let reference = form_value(&r.body, "ref").unwrap_or_default();
-            let problem = if !is_address(&to) {
-                Some("That address is not valid. It should be 128 letters and numbers.")
-            } else if !is_decimal(&amount) || is_zero(&amount) {
+            let to = match Address::parse(&to) {
+                Ok((a, _)) => a.to_hex(), // the wallet command gets the plain form
+                Err(e) => return json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(&address_problem(e)))),
+            };
+            let problem = if !is_decimal(&amount) || is_zero(&amount) {
                 Some("Enter an amount greater than zero, like 5 or 0.25.")
             } else if !is_decimal(&fee) {
                 Some("Enter a fee like 0.1.")
@@ -758,7 +696,7 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                 return json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(p)));
             }
             let mut args: Vec<String> =
-                vec!["send".into(), "--to".into(), to.to_ascii_lowercase(), "--amount".into(), amount, "--fee".into(), fee];
+                vec!["send".into(), "--to".into(), to, "--amount".into(), amount, "--fee".into(), fee];
             if !reference.is_empty() {
                 args.push("--invoice".into());
                 args.push(reference);
@@ -769,6 +707,11 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                 json(&mut s, 409, "{\"error\":\"Another action is still running. Wait for it to finish.\"}")
             }
         }
+        ("POST", "/api/address") => match Address::parse(&form_value(&r.body, "to").unwrap_or_default()) {
+            // for the page's Review step: is it a whole address, and could a typo have been caught?
+            Ok((_, checked)) => json(&mut s, 200, &format!("{{\"checked\":{checked}}}")),
+            Err(e) => json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(&address_problem(e)))),
+        },
         ("POST", "/api/claim") => {
             let code: String = form_value(&r.body, "voucher").unwrap_or_default().split_whitespace().collect();
             if !is_voucher(&code) {
@@ -784,18 +727,17 @@ fn handle(sh: Arc<Shared>, mut s: TcpStream) {
                 json(&mut s, 409, "{\"error\":\"Another action is still running. Wait for it to finish.\"}")
             }
         }
-        ("GET", "/api/claimcfg") => json(&mut s, 200, &format!("{{\"url\":{}}}", jstr(&claim_url()))),
-        ("POST", "/api/pow") => {
-            let challenge = form_value(&r.body, "challenge").unwrap_or_default();
-            let bits: u32 = form_value(&r.body, "bits").and_then(|b| b.parse().ok()).unwrap_or(0);
-            let shape_ok = !challenge.is_empty()
-                && challenge.len() <= 200
-                && challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b));
-            if !shape_ok || !(8..=30).contains(&bits) {
-                return json(&mut s, 400, "{\"error\":\"The claim website sent a puzzle this app does not understand.\"}");
+        ("POST", "/api/claim/code") => {
+            // Asks the claim website for a code, through Tor only (claim.rs). Takes about a minute.
+            if sh.claim_busy.swap(true, Ordering::SeqCst) {
+                return json(&mut s, 409, "{\"error\":\"Already asking for a claim code. Wait a moment.\"}");
             }
-            let nonce = solve_pow(&challenge, &sh.cfg.address.to_ascii_lowercase(), bits);
-            json(&mut s, 200, &format!("{{\"nonce\":\"{nonce}\"}}"))
+            let r = (sh.cfg.claim_code)(&sh.cfg.address);
+            sh.claim_busy.store(false, Ordering::SeqCst);
+            match r {
+                Ok(code) => json(&mut s, 200, &format!("{{\"voucher\":{}}}", jstr(&code))),
+                Err(e) => json(&mut s, 400, &format!("{{\"error\":{}}}", jstr(&e))),
+            }
         }
         ("GET", "/api/viewkey") => json(&mut s, 200, &format!("{{\"viewkey\":{}}}", jstr(&sh.cfg.view_key))),
         ("POST", "/api/received") | ("POST", "/api/receipt") | ("POST", "/api/verify") => {
@@ -908,7 +850,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/?t={}", cfg.token);
     let open = cfg.open_browser;
-    let sh = Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), port });
+    let sh = Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), claim_busy: AtomicBool::new(false), port });
     println!("\nLatens is open in your browser. If it did not open, copy this address into your browser:\n  {url}\n");
     println!("Keep this window open while you use Latens. Press Ctrl-C here (or Quit in the app) to stop.");
     if open {
@@ -932,21 +874,6 @@ pub fn run(cfg: Config) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn claim_website_address_and_puzzle() {
-        assert!(is_claim_url("https://latens.example/"));
-        assert!(is_claim_url("https://swap.latens.example:8443/claims/"));
-        for bad in ["http://latens.example/", "https://", "https:///x", "https://a b", "https://x;script-src *", "javascript:x"] {
-            assert!(!is_claim_url(bad), "{bad}");
-        }
-        assert_eq!(leading_zero_bits(&[0, 0, 0x1f, 0xff]), 19);
-        assert_eq!(leading_zero_bits(&[0x80]), 0);
-        use sha2::{Digest, Sha256};
-        let n = solve_pow("1700000000.abcd.ef01", &"ab".repeat(64), 12);
-        let h = Sha256::digest(format!("1700000000.abcd.ef01:{}:{n}", "ab".repeat(64)).as_bytes());
-        assert!(leading_zero_bits(&h) >= 12);
-    }
 
     #[test]
     fn claim_codes_and_messages() {
@@ -985,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn decimals_and_addresses() {
+    fn decimals() {
         for ok in ["1", "12.5", "0.000000001", ".5", "5."] {
             assert!(is_decimal(ok), "{ok}");
         }
@@ -993,8 +920,6 @@ mod tests {
             assert!(!is_decimal(bad), "{bad}");
         }
         assert!(is_zero("0") && is_zero("0.000") && !is_zero("0.001"));
-        assert!(is_address(&"ab".repeat(64)));
-        assert!(!is_address(&"ab".repeat(63)) && !is_address(&"zz".repeat(64)));
     }
 
     #[test]
@@ -1073,13 +998,15 @@ mod rt1_poc {
                 calls.lock().unwrap().push(a.to_vec());
                 (true, "[verified] 1000 LTNS to recipient tag 0a0b0c0d0e0f... in block 5 (final). This proves the payment, not who paid.\n".into())
             }),
+            claim_code: Box::new(|a: &str| Err(format!("no Tor for {}", &a[..4]))),
+            plain_backup: Some("/x/my.wallet.plain-backup".into()),
             networks: Box::new(Vec::new),
             on_quit: Box::new(|| {}),
             updates: None,
             release_keys: vec!["SHA256:test".into()],
             open_browser: false,
         };
-        Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), port })
+        Arc::new(Shared { cfg, st: Mutex::new(State::default()), busy: AtomicBool::new(false), ai_busy: AtomicBool::new(false), claim_busy: AtomicBool::new(false), port })
     }
 
     /// Sends one raw HTTP request to `handle` and returns the response text.
@@ -1159,5 +1086,55 @@ mod rt1_poc {
         let ok = req(&sh, &l, format!("GET /?t={TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert!(ok.contains("Referrer-Policy: no-referrer") && ok.contains("frame-ancestors 'none'"));
         assert!(calls.lock().unwrap().is_empty());
+    }
+    /// Runs one request and gives back (status line, JSON).
+    fn call(sh: &Arc<Shared>, l: &TcpListener, raw: String) -> (String, serde_json::Value) {
+        let r = req(sh, l, raw);
+        let (head, body) = r.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), serde_json::from_str(body).unwrap())
+    }
+
+    #[test]
+    fn send_takes_both_address_forms_and_refuses_typos_and_testnet() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sh = shared(calls.clone(), port);
+        let a = crate::wallet::Keys::from_seed("ui send test").address();
+        let (hex, checked) = (a.to_hex(), a.to_checked());
+        for (form, is_checked) in [(hex.clone(), false), (checked.clone(), true), (checked.to_uppercase(), true)] {
+            let (st, v) = call(&sh, &l, post("/api/address", &format!("to={form}"), port));
+            assert!(st.contains("200") && v["checked"] == is_checked, "{st} {v}");
+            assert!(call(&sh, &l, post("/api/send", &format!("to={form}&amount=1&fee=0.001"), port)).0.contains("200"));
+            wait_idle(&sh);
+            let argv = calls.lock().unwrap().pop().unwrap();
+            assert_eq!(argv[..3], ["send".to_string(), "--to".into(), hex.clone()], "the wallet always gets the plain form");
+        }
+        let typo = format!("{}{}", &checked[..140], if checked.ends_with('0') { '1' } else { '0' });
+        for (bad, why) in [(typo, "typo"), (checked.replace("ltnsm", "ltnsq"), "TESTNET"), (hex[1..].into(), "not a complete"), (String::new(), "not a complete")] {
+            for path in ["/api/address", "/api/send"] {
+                let (st, v) = call(&sh, &l, post(path, &format!("to={bad}&amount=1&fee=0.001"), port));
+                assert!(st.contains("400") && v["error"].as_str().unwrap().contains(why), "{path} {why}: {v}");
+            }
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_page_can_only_talk_to_this_program() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let sh = shared(Arc::new(Mutex::new(Vec::new())), port);
+        let page = req(&sh, &l, format!("GET /?t={TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert!(page.contains("connect-src 'self'; img-src"), "no website in the page's policy");
+        assert_eq!(PAGE.matches("fetch(").count(), 1, "only api()");
+        // the claim button: the program's own answer, here "no Tor", and nothing else is tried
+        let (st, v) = call(&sh, &l, post("/api/claim/code", "", port));
+        assert!(st.contains("400") && v["error"] == "no Tor for abab", "{st} {v}");
+        assert!(!sh.claim_busy.load(Ordering::SeqCst));
+        assert!(PAGE.contains("through Tor") && !PAGE.contains("over the normal internet"));
+        // an unprotected copy of the key is shown
+        let (_, v) = call(&sh, &l, format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\n\r\n"));
+        assert_eq!(v["plain_backup"], "/x/my.wallet.plain-backup");
     }
 }

@@ -54,7 +54,7 @@ def rules(platform):
 
 
 SECRET_NAME = re.compile(
-    r"(^|/)(host-secrets|latens-data|network-secrets)(/|$)|\.(key|wallet|pem|plain-backup)$"
+    r"(^|/)(host-secrets|latens-data|network-secrets)(/|$)|\.(key|wallet|pem|plain-backup|enc-tmp-[0-9a-f]+)$"
     r"|(^|/)(signed_slot|yggdrasil\.json|i2p-host\.dat|swap\.env|\.env|\.DS_Store|__MACOSX)(/|$)|(^|/)\._")
 SECRET_TEXT = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 # Folder names of a build computer: macOS, Linux and Windows accounts, GitHub's runners, temporary folders.

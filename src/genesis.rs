@@ -127,7 +127,8 @@ pub fn write_secret_file(path: &Path, secret: &[u8]) -> io::Result<()> {
     }
     let mut f = opts.open(path)?;
     f.write_all(hex::encode(secret).as_bytes())?;
-    f.write_all(b"\n")
+    f.write_all(b"\n")?;
+    f.sync_all()
 }
 
 pub fn read_secret_file(path: &Path) -> io::Result<Vec<u8>> {

@@ -37,7 +37,7 @@ wallet key and spend without it. Give the agent only this script, a small wallet
 
 Exit codes: 0 submitted/ok | 2 queued offline (NOT sent yet) | 3 outcome unknown (do NOT pay again) | 1 failed | 4 refused
 """
-import argparse, fcntl, getpass, json, logging, os, re, signal, socket, subprocess, sys, time
+import argparse, fcntl, getpass, hashlib, json, logging, os, re, signal, socket, subprocess, sys, time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -54,6 +54,7 @@ PEER_RES = (re.compile(r"^[a-z2-7]{56}\.onion(:\d{1,5})?$"),
             re.compile(r"^[a-z2-7]{52,60}\.b32\.i2p(:\d{1,5})?$"),
             re.compile(r"^\[[0-9a-fA-F:]{2,39}\](:\d{1,5})?$"))
 ENC_PREFIX = "latens-wallet-enc1:"
+CHECKED_PREFIX = "ltnsm"                # address with typo protection (src/wallet.rs, Address::to_checked)
 REQUEST_PREFIX = "latens:"              # payment request / invoice format of the CLI (receipt.rs)
 TOR_PORTS = (9055, 9050, 9150)          # Latens' own bundled Tor, system Tor, Tor Browser
 ACTIONS = {"balance", "send", "claim", "received", "receipt", "verify-receipt"}
@@ -352,15 +353,28 @@ def do_send(cfg: Cfg, to: str, amount: str, ref: str, timeout: int) -> Result:
     return Result("failed", " | ".join(clean_lines(cp.stderr or cp.stdout)) or f"CLI exit code {cp.returncode}")
 
 
+def plain_address(s: Optional[str]) -> Optional[str]:
+    """The 128-character form of a mainnet address, or None. Takes that form (no typo protection) or the checked one:
+    "ltnsm" + the 128 characters + 8 check characters, which must match. The CLI is always given the plain form."""
+    s = (s or "").strip().lower()
+    if not s.startswith(CHECKED_PREFIX):
+        return s if ADDR_RE.match(s) else None
+    addr, check = s[len(CHECKED_PREFIX):][:128], s[len(CHECKED_PREFIX):][128:]
+    if not ADDR_RE.match(addr):
+        return None
+    return addr if check == hashlib.sha256(b"latens mainnet address v1:" + addr.encode()).hexdigest()[:8] else None
+
+
 def parse_invoice(s: str) -> Optional[dict]:
     """latens:ADDRESS[?amount=X][&id=REF] -> {"to", "amount" or None, "id" or None}. Strict: anything odd -> None."""
     s = (s or "").strip()
     if not s.startswith(REQUEST_PREFIX) or not s.isascii():
         return None
     addr, _, query = s[len(REQUEST_PREFIX):].partition("?")
-    if not ADDR_RE.match(addr):
+    addr = plain_address(addr)
+    if addr is None:
         return None
-    out = {"to": addr.lower(), "amount": None, "id": None}
+    out = {"to": addr, "amount": None, "id": None}
     for kv in filter(None, query.split("&")):
         k, sep, v = kv.partition("=")
         if not sep or k not in ("amount", "id") or out[k] is not None:
@@ -637,6 +651,8 @@ def main() -> int:
         code = {"ok": 0, "timeout_unknown": 3, "bad_input": 4}.get(res.status, 1)
         return finish(res, code)
 
+    if a.to is not None and plain_address(a.to):
+        a.to = plain_address(a.to)
     # ---- send --pay INVOICE: take address, amount and ref from the invoice (they must agree with any flags given)
     if a.pay is not None:
         inv = parse_invoice(a.pay)
@@ -671,7 +687,7 @@ def main() -> int:
     amount = finite_decimal(a.amount) if a.amount and a.amount.isascii() and AMOUNT_RE.match(a.amount) else None
     fee = finite_decimal(a.fee) if re.match(r"^\d{1,6}(\.\d{1,9})?$", a.fee or "") else None
     if not a.to or not ADDR_RE.match(a.to):
-        problems.append("--to must be a 128-character hex address")
+        problems.append("--to must be a Latens mainnet address: 128 hex characters, or the ltnsm... form without a typo")
     if amount is None or amount <= 0:
         problems.append("--amount must be a positive number like 0.25")
     elif amount > limits["max_amount"]:

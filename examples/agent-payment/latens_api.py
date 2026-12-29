@@ -226,8 +226,9 @@ async def send(req: SendRequest):
         if amount_txt is None:
             return bad("amount must be a plain positive number like 0.25 (digits and one dot, no exponent)")
     amount = Decimal(amount_txt)
-    if not ap.ADDR_RE.match(to_address):
-        return bad("to_address must be a 128-character hex Latens address")
+    to_address = ap.plain_address(to_address)
+    if to_address is None:
+        return bad("to_address must be a Latens mainnet address: 128 hex characters, or the ltnsm... form without a typo")
     if not ap.REF_RE.match(ref) or ref in ap.ACTIONS:
         return bad("ref: 1-16 letters, digits, . _ - (starting with a letter or digit)")
     to = to_address.lower()
