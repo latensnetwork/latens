@@ -56,7 +56,7 @@ PEER_RES = (re.compile(r"^[a-z2-7]{56}\.onion(:\d{1,5})?$"),
 ENC_PREFIX = "latens-wallet-enc1:"
 REQUEST_PREFIX = "latens:"              # payment request / invoice format of the CLI (receipt.rs)
 TOR_PORTS = (9055, 9050, 9150)          # Latens' own bundled Tor, system Tor, Tor Browser
-ACTIONS = {"balance", "send", "claim", "received", "receipt", "verify-receipt"}
+ACTIONS = {"balance", "send", "claim", "received", "receipt", "verify-receipt", "move-all"}
 DEFAULT_LIMITS = {"max_amount": Decimal("1"), "daily_limit": Decimal("3000")}
 # Ledger statuses that mean "coins may have left the wallet": they block reuse of the ref and count toward the limit.
 SPENDING_STATUSES = ("started", "submitted", "queued_offline", "timeout_unknown", "sent_unconfirmed")

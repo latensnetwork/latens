@@ -727,7 +727,32 @@ fn run_update(args: &[String]) {
     }
 }
 
+/// The actions of `latens wallet`, and its options that take no value.
+const WALLET_ACTIONS: [&str; 7] = ["balance", "send", "claim", "received", "receipt", "verify-receipt", "move-all"];
+const WALLET_SWITCHES: [&str; 3] = ["--clearnet-allow-private", "--json", "--last"];
+
+/// What `latens wallet` was asked to do: the one word that is not an option or an option's value.
+/// The value after an option is never read as an action, whatever it says. Err = nothing may be done.
+fn wallet_action(args: &[String]) -> Result<&str, String> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a.starts_with("--") {
+            if !WALLET_SWITCHES.contains(&a.as_str()) && it.next().is_none() {
+                return Err(format!("{a} needs a value"));
+            }
+        } else if !WALLET_ACTIONS.contains(&a.as_str()) {
+            return Err(format!("unexpected word {a:?}"));
+        } else if found.replace(a.as_str()).is_some() {
+            return Err("more than one action given".into());
+        }
+    }
+    found.ok_or_else(|| "no action given".into())
+}
+
 fn run_wallet(args: &[String]) {
+    let action = wallet_action(args).unwrap_or_else(|e| die(format!("{e}; nothing was done (run `latens help`)")));
+    invoice_flag(args); // a bad payment ID stops here, before anything else happens
     let key_path = PathBuf::from(need(args, "--key"));
     let keys = genesis::load_wallet_keys(&key_path).unwrap_or_else(|e| die(e));
     let ps = proof_system();
@@ -740,12 +765,6 @@ fn run_wallet(args: &[String]) {
     let peers = accepted_peers(&transport, flags(args, "--peer"));
     let ble = ble_fallback_arg(args);
     let lan = lan_relay_arg(args);
-    let action = args
-        .iter()
-        .rev()
-        .find(|a| matches!(a.as_str(), "balance" | "send" | "claim" | "received" | "receipt" | "verify-receipt" | "move-all"))
-        .cloned()
-        .unwrap_or_else(|| usage());
 
     // 1. Re-verify the cached chain (never trust the cache file blindly).
     restore_cached_chain(&mut chain, &cache, Path::new(&need(args, "--genesis")), "wallet");
@@ -813,8 +832,8 @@ fn run_wallet(args: &[String]) {
         outbox.len()
     );
 
-    if matches!(action.as_str(), "received" | "receipt" | "verify-receipt") {
-        match action.as_str() {
+    if matches!(action, "received" | "receipt" | "verify-receipt") {
+        match action {
             "received" => {
                 let list = payments_for(&chain, &my_view, Some(my_nk), invoice_flag(args));
                 show_received(&chain, &list, args.iter().any(|a| a == "--json"));
@@ -1023,12 +1042,10 @@ fn load_synced_chain(args: &[String], cache: &Path) -> Blockchain {
 
 /// Watch-only: `latens watch --view-key KEY_OR_FILE --genesis G ... received|receipt|verify-receipt`.
 fn run_watch(args: &[String]) {
-    let action = args
-        .iter()
-        .rev()
-        .find(|a| matches!(a.as_str(), "received" | "receipt" | "verify-receipt"))
-        .cloned()
-        .unwrap_or_else(|| usage());
+    let action = wallet_action(args).unwrap_or_else(|e| die(e));
+    if !matches!(action, "received" | "receipt" | "verify-receipt") {
+        die(format!("a viewing key can't {action}"));
+    }
     let cache = flag(args, "--cache").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("watch.chain"));
     if action == "verify-receipt" {
         let chain = load_synced_chain(args, &cache);
@@ -1421,4 +1438,25 @@ fn demo() {
     println!("[chain] final height {}", chain.tip().header.block_number);
 
     println!("\nTo run a local devnet: `latens dev-init --dir devnet`, then `latens node` / `latens wallet` (needs I2P, Yggdrasil or Tor).");
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    #[test]
+    fn a_value_is_never_read_as_the_wallet_action() {
+        let go = |s: &str| wallet_action(&s.split(' ').map(String::from).collect::<Vec<_>>()).map(str::to_string);
+        for id in WALLET_ACTIONS {
+            assert_eq!(go(&format!("--key k --genesis g --peer p send --to a --amount 1 --fee 0.1 --invoice {id}")).unwrap(), "send");
+            assert_eq!(go(&format!("--key {id} --cache {id} balance")).unwrap(), "balance");
+            assert!(go(&format!("--key k send --to a {id}")).is_err(), "two actions");
+        }
+        assert_eq!(go("--key k received --json --invoice x").unwrap(), "received");
+        assert_eq!(go("--clearnet-allow-private receipt --last --to a").unwrap(), "receipt");
+        assert_eq!(go("--key k move-all --to a --fee 0.1").unwrap(), "move-all");
+        for bad in ["--key k", "--key k send --invoice", "--key k sned --to a", "-x send", "--key k send --to a extra"] {
+            assert!(go(bad).is_err(), "{bad}");
+        }
+    }
 }

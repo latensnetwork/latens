@@ -1156,6 +1156,13 @@ mod rt1_poc {
         }
         let big = format!("POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\nContent-Length: 999999\r\n\r\n");
         assert_eq!(req(&sh, &l, big), "", "oversize body: connection dropped");
+        // a reference that is also a wallet command never gets past the app
+        for r in ["move-all", "send", "claim", "balance", "--to", "-x"] {
+            let body = format!("to={}&amount=1&fee=0.1&ref={r}", "ab".repeat(64));
+            let post = format!("POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Latens-Token: {TOKEN}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let a = req(&sh, &l, post);
+            assert!(a.starts_with("HTTP/1.1 400") && a.contains("The reference can have"), "{r}: {a}");
+        }
         let ok = req(&sh, &l, format!("GET /?t={TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert!(ok.contains("Referrer-Policy: no-referrer") && ok.contains("frame-ancestors 'none'"));
         assert!(calls.lock().unwrap().is_empty());
