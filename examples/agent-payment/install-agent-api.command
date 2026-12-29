@@ -24,18 +24,27 @@ for f in latens agent_payment.py latens_api.py agent-wallet.dat network/genesis.
   [ -e "$SRC/$f" ] || { echo "STOP: $f not found in $SRC"; exit 1; }
 done
 
+MOVE="agent-wallet.dat agent-wallet.chain agent-wallet.sent agent-wallet.outbox agent-wallet.invoices agent_payments.jsonl
+      agent_payment.log api_token.txt agent_payment.conf"
+for f in $MOVE; do
+  if [ -e "$f" ] && [ -e "$DEST/$f" ]; then
+    echo "STOP: $f is both here and in $DEST. Nothing was changed: installing again could replace that wallet or its"
+    echo "payment records. To update the programs only, run update-agent-api.command."
+    exit 1
+  fi
+done
+
 mkdir -p "$DEST/network"
 chmod 700 "$DEST"
 # Program files: copied (the Desktop copies stay for your normal wallet app).
 cp -p latens agent_payment.py latens_api.py "$DEST/"
 cp -p network/genesis.json network/peers.txt "$DEST/network/"
 # Agent wallet and its records: MOVED, so there is only ever one ledger (two copies could pay twice).
-for f in agent-wallet.dat agent-wallet.chain agent-wallet.sent agent-wallet.outbox agent_payments.jsonl \
-         agent_payment.log api_token.txt agent_payment.conf; do
+for f in $MOVE; do
   if [ -e "$f" ]; then mv "$f" "$DEST/"; echo "moved $f"; fi
 done
 rm -f agent-wallet.lock
-[ -e "$DEST/agent_payment.conf" ] || printf '{"max_amount": "1", "daily_limit": "5000"}\n' > "$DEST/agent_payment.conf"
+[ -e "$DEST/agent_payment.conf" ] || printf '{"max_amount": "1", "daily_limit": "50", "payees": []}\n' > "$DEST/agent_payment.conf"
 chmod 600 "$DEST"/agent-wallet.* "$DEST"/agent_payment.conf "$DEST"/api_token.txt 2>/dev/null || true
 
 mkdir -p "$HOME/Library/LaunchAgents"
@@ -69,6 +78,11 @@ if curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/bal
   echo "DONE: the Latens agent API is running in the background and starts again at every login."
   echo "Folder: $DEST   (the agent wallet now lives here)"
   echo "Token:  $DEST/api_token.txt"
+  echo
+  echo "Limits and approved payees: $DEST/agent_payment.conf"
+  echo "Nothing can be paid until you list the addresses this agent may pay under \"payees\" in that file (see the README)."
+  echo "Settings check:"
+  "$PY" "$DEST/agent_payment.py" check 2>/dev/null || true
 else
   echo
   echo "The API did not answer yet. Last lines of $DEST/api-server.log:"
