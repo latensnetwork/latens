@@ -288,8 +288,8 @@ fn protected_key_file_opens_only_with_its_passphrase() {
     let p = dir.join("p.wallet");
     let k = Keys::from_seed("protected");
     genesis::write_secret_file(&p, &k.to_bytes()).unwrap();
-    let backup = keystore::protect_file(&p, "a long test passphrase").unwrap();
-    assert!(backup.exists(), "the plain original is kept");
+    keystore::protect_file(&p, "a long test passphrase").unwrap();
+    assert!(keystore::plain_leftover(&p).is_none(), "no plain copy is kept");
     let text = std::fs::read_to_string(&p).unwrap();
     assert!(keystore::is_encrypted(&text));
     assert!(!text.contains(&hex::encode(k.to_bytes())), "the key must not appear in the protected file");
@@ -1870,6 +1870,13 @@ fn payment_id_and_request_parsing() {
     assert_eq!((r.to, r.amount, r.id), (to, Some(5 * LTNS + LTNS / 2), Some(id)));
     let bare = parse_request(&format!("latens:{}", to.to_hex())).unwrap();
     assert_eq!((bare.amount, bare.id), (None, None));
+    // the form with typo protection works in an invoice too; invoices we make keep the plain form, which
+    // older wallets can read
+    let checked = to.to_checked();
+    assert_eq!(parse_request(&format!("latens:{checked}?amount=1")).unwrap().to, to);
+    let typo = format!("{}{}", &checked[..140], if checked.ends_with('0') { '1' } else { '0' });
+    assert!(parse_request(&format!("latens:{typo}?amount=1")).is_none());
+    assert!(!req.contains("ltnsm") && req.contains(&to.to_hex()));
     assert!(parse_request("latens:zz").is_none());
     assert!(parse_request(&format!("latens:{}?amount=0", to.to_hex())).is_none());
     assert!(parse_request(&format!("latens:{}?amount=1&amount=2", to.to_hex())).is_none());

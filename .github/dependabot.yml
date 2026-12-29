@@ -1,0 +1,22 @@
+# Weekly pull requests for newer Rust crates and GitHub Actions. They only propose: nothing is merged by itself.
+# Before merging a Rust one: the tests must pass and the circuit fingerprint (packaging/check_program.sh) must not
+# change. halo2, pasta, the signature and the hash crates decide what the network accepts, so they are never part of a group.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      rust-crates:
+        patterns: ["*"]
+        exclude-patterns: ["halo2*", "pasta_curves", "ff", "group", "blake3", "blake2b_simd", "bincode", "*-dalek"]
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

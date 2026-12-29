@@ -53,9 +53,10 @@ The Windows and Linux packages are built by `.github/workflows/build-wallets.yml
 
 ## Your wallet is yours alone (keys and passphrase)
 - Your wallet is created on YOUR computer. Nobody else ever sees your key or passphrase, including the Latens team.
-- Protect the key file with a passphrase: `latens quickstart` offers it on first run, or run `latens wallet-encrypt --key FILE` any time.
+- Protect the key file with a passphrase: `latens quickstart` offers it on first run, or run `latens wallet-encrypt --key FILE` any time. A new wallet made with a passphrase is written protected from the start.
 - Only you can recover it. Wallets created in the wallet app since v0.9.8 have a 24-word recovery phrase that rebuilds them on any computer: write it on paper and keep it offline. Older wallets have no phrase and need a backup of `latens-data/my.wallet` (and its passphrase, if you set one). Without the phrase or a backup the coins are gone, and nobody can restore them.
-- The tool keeps your plain, unprotected original as `FILE.plain-backup`. After you have tested the passphrase, delete that file yourself.
+- No unprotected copy is kept: the protected file is written, read back and opened, and only then replaces the plain one. Versions up to v0.9.11 did leave one, `FILE.plain-backup`, next to the wallet. If it is still there, the wallet says so at the start and offers to delete it (or run `latens wallet-encrypt --key FILE --remove-plain-backup`). It first proves that your passphrase opens the protected file and that both hold the same key, and you have to type DELETE.
+- Deleting or overwriting a file does not guarantee that it is gone: SSDs, backups and other copies of the folder can still hold the unprotected key. If someone else could have got one, make a new wallet and send your coins to it.
 - A passphrase does not protect you from malware on your computer while the wallet is unlocked.
 
 ## Updating (from v0.9.11 on)
@@ -66,7 +67,18 @@ syncs with (over I2P/Tor, no website), accepts only a program signed with a Late
 Update. Only the program file and, since v0.9.12, the bundled Tor files are replaced, together or not at all;
 `latens-data/` is not touched and the old program is kept as `latens.old`. A node can at most hide an update from you. To stop the automatic check, create an empty file
 `latens-data/no-update-check`. How it works: `src/update.rs`. Versions before v0.9.11 must be replaced by hand
-once: unzip the new version and copy your `latens-data` folder into it.
+once:
+1. Quit Latens and unzip the new version. Do not start it yet.
+2. Copy your `latens-data` folder into the new folder. (If there already is one with a wallet in it, stop: do not
+   replace or merge them, or you can lose that wallet.)
+3. Start the new version. Check that it shows your address and balance. If it offers to delete an unprotected copy
+   of your key, do that.
+4. Only then delete the old Latens folder. Do not keep both: the old one still has your wallet file in it, and
+   possibly an unprotected copy of your key.
+
+Why copy and then delete, not move: between two disks a move is a copy and a delete in one go, and if it stops
+halfway, or replaces a folder that is already there, the wallet file can be lost. This way the original stays
+until you have seen the new one work.
 
 ## Build, run, test
 
@@ -81,7 +93,7 @@ What was tested, how, and what has *not* been done yet: [TESTING.md](TESTING.md)
 
 How to check the downloads (signed checksums, what is inside each zip, building it yourself): [docs/VERIFY.md](docs/VERIFY.md).
 
-v0.9.12 builds with `cargo build --release`, and `cargo test --release` runs 171 tests (one sends real
+v0.9.12 builds with `cargo build --release`, and `cargo test --release` runs 185 tests (one sends real
 LAN multicast, so it fails where that is blocked). The circuit fingerprint is `3c965283...dd33` (Nov 25, 2026: note tree depth 32; was `ffbeabd2...2f3c`).
 See CHANGES-RENAME.md. A live devnet run exercised every tier. Every node and wallet derives the Halo2 parameters and keys at startup (a few seconds) and
 prints a circuit fingerprint; all honest nodes print the same one. On Linux the Bluetooth build compiles libdbus from source
@@ -165,6 +177,27 @@ recommendations. Details in [docs/TRANSPORTS.md](docs/TRANSPORTS.md#would-more-t
   one adds attack surface, makes the node's traffic mix more distinctive, and splits peers
   across more networks, while adding little anonymity on top of I2P + Tor. Clearnet is used
   only for the narrow job of downloading public block data (hybrid mode, below).
+
+## Addresses
+
+An address is 128 hex characters: the owner tag and the encryption key. It has no check in it, so a typo is
+almost always another valid address, and coins sent there are lost. Since v0.9.12 the same address also has a form
+with typo protection: `ltnsm`, the 128 characters, and 8 check characters (the first 4 bytes of
+SHA-256 of `latens mainnet address v1:` and the 128 characters). Every place that takes an address takes both.
+
+- The wallet still shows, copies and puts in invoices the 128-character form, because wallets before v0.9.12 and
+  the buy website read only that. The protected form is on the Receive tab, or `latens address --key FILE --checked`.
+- It is only a way of writing: keys, files and the chain are the same as before.
+- v0.10 testnet long addresses start with `ltnsq` and are refused by name; the testnet does not read `ltnsm`. The
+  128-character form is the same on both networks, so it can't tell them apart.
+
+## The free claim and your privacy (`src/claim.rs`)
+
+The one-click claim has to give the Latens website this wallet's address. Since v0.9.12 the program does that
+through Tor only, on a route of its own, with the website's name looked up by Tor and its certificate checked. If
+Tor isn't running the claim stops; it never uses the normal internet instead. The website still learns the address,
+the time and that the request came through Tor, and a claim is public on the chain: it names the address it paid.
+Up to v0.9.11 the claim went over the normal internet, so the website could see the IP address behind the wallet.
 
 ## Invoices, viewing keys and receipts (`src/receipt.rs`, `src/wallet.rs`)
 

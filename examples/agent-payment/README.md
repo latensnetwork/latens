@@ -48,7 +48,7 @@ The first `balance` downloads and checks the whole chain over Tor (about 5 minut
 python3 agent_payment.py send --to RECIPIENT_ADDRESS --amount 0.1 --ref order-17
 ```
 
-- `--to`: the recipient's Latens address (128 hex characters).
+- `--to`: the recipient's Latens address: 128 hex characters, or the form with typo protection (`ltnsm...`, refused if a character is wrong). Prefer the second when you have it.
 - `--ref`: a short reference (1-16 letters, digits, `.` `_` `-`), for example `order-17`. Words the Latens program uses itself, such as `invoice`, are refused. It is also the **idempotency key**: the same `--ref` is refused a second time, so a retry can't pay twice.
 - `--wait-mined 300`: optionally wait (up to 300 s) until the payment has left the outbox (normally: it is in a block).
 

@@ -8,7 +8,7 @@ judge it and repeat it.
 Last updated: December 28, 2026 (current version: v0.9.12).
 
 The results below are from the version and date given with each one, mostly v0.9.6. They have not
-all been repeated on v0.9.12, which has 171 automated tests. On Windows, v0.9.11 was tested by hand
+all been repeated on v0.9.12, which has 185 automated tests. On Windows, v0.9.11 was tested by hand
 with an existing wallet only: creating a new wallet, sending, and the Update button have not been
 tested there yet.
 

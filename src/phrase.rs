@@ -141,8 +141,28 @@ fn show(words: &[String]) {
     );
 }
 
-fn write_wallet(out: &Path, keys: &Keys) -> Result<(), String> {
-    genesis::write_secret_file(out, &keys.to_bytes()).map_err(|e| format!("{}: {e}", out.display()))
+/// With a passphrase, only the protected file is ever written.
+fn write_wallet(out: &Path, keys: &Keys, pass: Option<&str>) -> Result<(), String> {
+    match pass {
+        Some(p) => keystore::write_protected(out, &keys.to_bytes(), p),
+        None => genesis::write_secret_file(out, &keys.to_bytes()).map_err(|e| format!("{}: {e}", out.display())),
+    }
+}
+
+/// Asked BEFORE the wallet file is written, so that an unprotected key never reaches the disk.
+fn choose_passphrase() -> Result<Option<Zeroizing<String>>, String> {
+    println!("\nYour wallet file can be locked with a passphrase. Without one, anyone who copies the file can spend your coins.");
+    loop {
+        if line("Add a passphrase now? (recommended) [Y/n] ")?.to_lowercase().starts_with('n') {
+            println!("No passphrase: the wallet file will not be protected. Latens offers it again at the next start.");
+            return Ok(None);
+        }
+        match keystore::prompt_new_passphrase() {
+            Ok(p) => return Ok(Some(Zeroizing::new(p))),
+            Err(e) if e == keystore::INPUT_ENDED => return Err(ended()),
+            Err(e) => println!("{e}."),
+        }
+    }
 }
 
 /// `latens wallet-new --out FILE`: makes a phrase wallet. Shows the words, checks three of them,
@@ -189,9 +209,11 @@ pub fn cli_new(args: &[String]) -> Result<(), String> {
     }
     clear_screen();
     let keys = keys_from_entropy(&entropy);
-    write_wallet(&out, &keys)?;
+    println!("Check passed.");
+    let pass = choose_passphrase()?;
+    write_wallet(&out, &keys, pass.as_ref().map(|p| p.as_str()))?;
     println!(
-        "Check passed. Your wallet is ready: {}\nAddress: {}\nYour 24 words can restore this wallet on any computer (Start Latens > restore).",
+        "\nYour wallet is ready: {}\nAddress: {}\nYour 24 words can restore this wallet on any computer (Start Latens > restore).",
         out.display(),
         keys.address().to_hex()
     );
@@ -236,7 +258,9 @@ pub fn cli_restore(args: &[String]) -> Result<(), String> {
     });
     let entropy = parse(&text)?;
     let keys = keys_from_entropy(&entropy);
-    write_wallet(&out, &keys)?;
+    // --phrase-stdin is for scripts, which can't answer: they run wallet-encrypt afterwards
+    let pass = if args.iter().any(|a| a == "--phrase-stdin") { None } else { choose_passphrase()? };
+    write_wallet(&out, &keys, pass.as_ref().map(|p| p.as_str()))?;
     println!(
         "Wallet restored: {}\nAddress: {}\nIf this is the address you expected, you're done. Your coins and history appear once the wallet has synced.",
         out.display(),
@@ -267,6 +291,24 @@ mod tests {
         let messy = format!("  {}\n", w.iter().map(|s| s.to_uppercase()).collect::<Vec<_>>().join("   "));
         assert_eq!(*parse(&messy).unwrap(), *e);
         assert_eq!(keys_from_entropy(&e).to_bytes(), keys_from_entropy(&parse(&w.join(" ")).unwrap()).to_bytes());
+    }
+
+    #[test]
+    fn a_wallet_made_with_a_passphrase_is_never_plain_on_disk() {
+        let d = std::env::temp_dir().join(format!("latens-phrase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let k = keys_from_entropy(&[9u8; 32]);
+        let (a, b) = (d.join("a.wallet"), d.join("b.wallet"));
+        write_wallet(&a, &k, Some("five random words here")).unwrap();
+        let t = std::fs::read_to_string(&a).unwrap();
+        assert_eq!(keystore::decrypt(&t, "five random words here").unwrap(), k.to_bytes());
+        assert!(!t.contains(&hex::encode(k.to_bytes())));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        write_wallet(&b, &k, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap().trim(), hex::encode(k.to_bytes()));
+        assert!(write_wallet(&a, &k, None).is_err() && write_wallet(&b, &k, Some("five random words here")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

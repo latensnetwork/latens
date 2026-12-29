@@ -111,6 +111,48 @@ impl Address {
         }
         Some(Self { owner, enc_pk })
     }
+
+    /// The same address with typo protection, for people to share: `ltnsm`, the 128 hex characters of
+    /// `to_hex`, then 8 more that depend on all of them. Only text: nothing on the chain or on disk uses it.
+    /// Programs from before v0.9.12 and the buy website only read the 128-hex form.
+    pub fn to_checked(&self) -> String {
+        let h = self.to_hex();
+        let c = address_check(&h);
+        format!("{CHECKED_PREFIX}{h}{c}")
+    }
+
+    /// Reads an address a person typed or pasted: the checked form, or the plain 128-hex one (which has no typo
+    /// protection). `true` = it was the checked form. Capital letters are fine.
+    pub fn parse(s: &str) -> Result<(Self, bool), &'static str> {
+        let s = s.trim().to_ascii_lowercase();
+        if s.starts_with(TESTNET_PREFIX) {
+            return Err("this is a Latens TESTNET address; this wallet is for mainnet. Ask for their mainnet address");
+        }
+        let Some(body) = s.strip_prefix(CHECKED_PREFIX) else {
+            return Self::from_hex(&s).map(|a| (a, false)).ok_or("this is not a complete Latens address. Copy all of it again");
+        };
+        if body.len() != 136 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("this address is not complete. Copy all of it again");
+        }
+        let (hex, check) = body.split_at(128);
+        if address_check(hex) != check {
+            return Err("this address has a typo: its check characters don't match. Copy all of it again");
+        }
+        Self::from_hex(hex).map(|a| (a, true)).ok_or("this is not a valid Latens address")
+    }
+}
+
+/// Start of a checked mainnet address ("m" for mainnet).
+pub const CHECKED_PREFIX: &str = "ltnsm";
+/// Start of the long addresses of the v0.10 testnet. A mainnet wallet must not pay one.
+const TESTNET_PREFIX: &str = "ltnsq";
+
+/// First 4 bytes of SHA-256("latens mainnet address v1:" + the 128 lowercase hex characters), as hex. SHA-256 of
+/// plain text, so that scripts (see examples/agent-payment) can check it too.
+fn address_check(hex128: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::new().chain_update("latens mainnet address v1:").chain_update(hex128).finalize();
+    hex::encode(&d[..4])
 }
 
 /// False for the low-order X25519 points (all-zero shared secret): a memo to such a key could be
@@ -562,5 +604,58 @@ mod low_findings_tests {
         assert!(!enc_pk_ok(&forged.enc_pk) && enc_pk_ok(&a.enc_pk));
         assert!(Address::from_hex(&forged.to_hex()).is_none());
         assert!(Address::from_hex(&a.to_hex()).is_some());
+    }
+    #[test]
+    fn checked_addresses_catch_every_single_typo_and_plain_ones_do_not() {
+        let a = Keys::from_seed("checked address test").address();
+        let c = a.to_checked();
+        assert_eq!((c.len(), &c[..5], &c[5..133]), (141, "ltnsm", a.to_hex().as_str()));
+        assert_eq!(Address::parse(&c), Ok((a, true)));
+        assert_eq!(Address::parse(&format!(" {}\n", c.to_uppercase())), Ok((a, true)));
+        assert_eq!(Address::parse(&a.to_hex()), Ok((a, false)), "old addresses still work");
+        // every one-character change, and every swap of neighbours
+        let b = c.as_bytes();
+        for i in 5..b.len() {
+            for r in b"0123456789abcdef".iter().filter(|r| **r != b[i]) {
+                let mut t = b.to_vec();
+                t[i] = *r;
+                assert!(Address::parse(std::str::from_utf8(&t).unwrap()).is_err(), "typo at {i}");
+            }
+            if i + 1 < b.len() && b[i] != b[i + 1] {
+                let mut t = b.to_vec();
+                t.swap(i, i + 1);
+                assert!(Address::parse(std::str::from_utf8(&t).unwrap()).unwrap_err().contains("typo"), "swap at {i}");
+            }
+        }
+        // why it is needed: almost every typo in a plain address is another valid address
+        let h = a.to_hex();
+        let missed = (0..128)
+            .filter(|i| {
+                let mut t = h.clone().into_bytes();
+                t[*i] = if t[*i] == b'0' { b'1' } else { b'0' };
+                Address::from_hex(std::str::from_utf8(&t).unwrap()).is_some_and(|x| x != a)
+            })
+            .count();
+        assert!(missed >= 126, "{missed}");
+        // cut off, or without its prefix
+        for bad in [&c[..140], &c[5..], &c[..133], "ltnsm", "", &h[..127]] {
+            assert!(Address::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn checked_address_vector_and_networks() {
+        // The same vector is in examples/agent-payment/test_addresses.py.
+        let h = "faa12d6ec721bea2ac519475bb312941e59c68c5ec6e367ff1ccf39046447a18ed225e095a3bca7534cfd5aece657d9d2c8493eeea8491657fe0b060729eaf14";
+        let a = Address::from_hex(h).unwrap();
+        assert_eq!(a.to_checked(), format!("ltnsm{h}00480e15"));
+        // a testnet address (ltnsq...) is refused by name, and a checked mainnet one is no 128-hex address
+        assert!(Address::parse("ltnsq2vXkT9").unwrap_err().contains("TESTNET"));
+        assert!(Address::parse(&a.to_checked().replace("ltnsm", "ltnsq")).unwrap_err().contains("TESTNET"));
+        assert!(Address::from_hex(&a.to_checked()).is_none());
+        // forged low-order key with a right check: still refused
+        let mut f = a;
+        f.enc_pk = [0u8; 32];
+        assert!(Address::parse(&f.to_checked()).is_err());
     }
 }

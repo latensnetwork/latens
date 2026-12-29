@@ -48,6 +48,10 @@ fn me() -> PathBuf {
 
 /// Asks one question. If the keyboard is gone (input closed or at its end), there will never be an
 /// answer: stop, instead of asking forever or taking silence for a yes.
+pub fn ask(q: &str) -> String {
+    prompt(q)
+}
+
 fn prompt(q: &str) -> String {
     print!("{q}");
     let _ = io::stdout().flush();
@@ -89,26 +93,24 @@ fn output_with_pass(mut c: Command, pass: Option<&str>) -> Option<std::process::
     }
 }
 
-/// Asks for the passphrase when the wallet file is protected. A plain wallet file in the user's own data
-/// folder is offered protection (the host's treasury wallet is left alone: other host tools read it).
-fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
+/// Asks for the passphrase when the wallet file is protected, and offers to delete an unprotected copy that an
+/// older version left. A plain wallet file in the user's own data folder is offered protection (the host's
+/// treasury wallet is left alone: other host tools read it), but not twice (`just_made`: it was a minute ago).
+fn unlock_or_protect(key: &Path, host_machine: bool, just_made: bool) -> Option<String> {
     let text = std::fs::read_to_string(key).unwrap_or_default();
     if crate::keystore::is_encrypted(&text) {
-        let mut backup = key.as_os_str().to_owned();
-        backup.push(".plain-backup");
-        let backup = std::path::PathBuf::from(backup);
-        if backup.exists() {
-            println!(
-                "\nWARNING: an UNPROTECTED copy of your wallet key is still here:\n  {}\nAnyone who copies it can spend your coins without your passphrase. Once you have checked that your\npassphrase opens the wallet (and your 24 words are written down), delete that file.\n",
-                backup.display()
-            );
+        if just_made {
+            println!("\nTo make sure you have it right, type your new passphrase once more. Latens asks for it at every start.");
         }
         return match crate::keystore::prompt_existing(&text, &key.display().to_string()) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                crate::keystore::offer_leftover_removal(key, &p, prompt);
+                Some(p)
+            }
             Err(e) => fail(&e),
         };
     }
-    if host_machine {
+    if host_machine || just_made {
         return None;
     }
     println!("\nYour wallet key file is NOT protected: anyone who copies it can spend your coins.\nOnly you hold your key and any passphrase. Nobody, including the Latens team, can recover them. If you lose them, the coins are gone.");
@@ -117,11 +119,12 @@ fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
     }
     match crate::keystore::prompt_new_passphrase() {
         Ok(p) => match crate::keystore::protect_file(key, &p) {
-            Ok(backup) => {
+            Ok(()) => {
                 println!(
-                    "\nDone. Your wallet file now needs your passphrase.\nThe plain, unprotected original was kept as:\n  {}\nWrite your passphrase down offline, check that it opens, then delete that backup file yourself.\n",
-                    backup.display()
+                    "\nDone. Your wallet file now needs your passphrase, and no unprotected copy was kept.\n{}\nWrite your passphrase down offline. Older backups of this wallet file have no passphrase: keep them safe too.\n",
+                    crate::keystore::ERASE_NOTE
                 );
+                crate::keystore::offer_leftover_removal(key, &p, prompt);
                 Some(p)
             }
             Err(e) => {
@@ -559,6 +562,14 @@ fn release_key_lines(data: &Path, genesis: &Path) -> Vec<String> {
     v
 }
 
+/// Tor's SOCKS port, or why there is none.
+fn tor_socks(nets: &[Net]) -> Result<SocketAddr, String> {
+    match nets.iter().find(|n| n.tier == Tier::Tor) {
+        Some(n) => n.socks.ok_or_else(|| n.why.clone()),
+        None => Err("this package has no Tor".into()),
+    }
+}
+
 /// The wallet app (ui.rs): opens in the browser, runs until the user quits.
 fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], addr: String, host_machine: bool, args: &[String], pass: &Option<String>) {
     let mut tb = [0u8; 16];
@@ -573,6 +584,7 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     let pass_w = pass.clone();
+    let tor = tor_socks(nets);
     let cfg = crate::ui::Config {
         token: hex::encode(tb),
         address: addr,
@@ -588,6 +600,11 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
                 Err(e) => (false, format!("error: could not start the wallet: {e}")),
             }
         }),
+        claim_code: Box::new(move |address: &str| {
+            use crate::claim;
+            claim::get_code(tor.clone(), &claim::claim_url(), address, &claim::public_roots())
+        }),
+        plain_backup: crate::keystore::plain_leftover(key).filter(|_| pass.is_some()).map(|p| p.display().to_string()),
         networks: Box::new(move || {
             nets_s
                 .iter()
@@ -639,6 +656,7 @@ fn join(args: &[String]) {
     // Wallet key: the host's treasury on the host machine, otherwise our own.
     let host_key = base.join("host-secrets").join("treasury.wallet");
     let host_key_exists = host_key.exists();
+    let mut just_made = false;
     let key = if host_key_exists {
         println!("(host machine: using the network treasury wallet)");
         host_key
@@ -659,10 +677,11 @@ fn join(args: &[String]) {
             if !matches!(ok, Ok(s) if s.success()) || !k.exists() {
                 fail("No wallet was created. Start Latens again to try once more.");
             }
+            just_made = true;
         }
         k
     };
-    let pass = unlock_or_protect(&key, host_key_exists);
+    let pass = unlock_or_protect(&key, host_key_exists, just_made);
     let mut addr_cmd = Command::new(me());
     addr_cmd.args(["address", "--key"]).arg(&key);
     let addr = output_with_pass(addr_cmd, pass.as_deref())
@@ -762,4 +781,18 @@ fn join(args: &[String]) {
         }
     }
     mn::kill_all();
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn the_claim_only_ever_gets_tors_port() {
+        let at = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+        let i2p = Net::new(Tier::I2p, Ok(at(4447)));
+        assert_eq!(tor_socks(&[i2p.clone(), Net::new(Tier::Tor, Ok(at(9055)))]), Ok(at(9055)));
+        assert!(tor_socks(&[i2p.clone(), Net::new(Tier::Tor, Err("blocked".into()))]).unwrap_err().contains("blocked"));
+        assert!(tor_socks(&[i2p]).is_err(), "never another network's port");
+    }
 }
