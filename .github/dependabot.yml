@@ -8,6 +8,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:   # big version jumps are done by hand, with a full review
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       rust-crates:
         patterns: ["*"]
