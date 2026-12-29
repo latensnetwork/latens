@@ -1,6 +1,10 @@
 #!/bin/bash
 # Makes the update folder that nodes hand out to wallets (see src/update.rs).
 # usage: make_update.sh VERSION ZIP_DIR PREFIX LATENS_BIN OUT_DIR SIGNING_KEY "NOTES" [MIN_HEIGHT] [full|tor] [PREVIOUS_ZIP_DIR]
+#    or: make_update.sh refresh OLD_MANIFEST NEW_MANIFEST SIGNING_KEY
+#   The offer carries today's date. Wallets (v0.9.12 and newer) show "No update news for N days, check
+#   latensnetwork.com" when they have seen nothing newly signed for 60 days, so sign again about once a month
+#   even when there is no new version: `refresh` changes only the date (use your own copy, not a node's).
 #   ZIP_DIR/PREFIX-vVERSION-{macos,windows-x64,linux-x64}.zip   the finished release zips (missing ones are skipped)
 #   LATENS_BIN    any latens program that runs on this computer (reads the network id from the zip's genesis.json)
 #   MIN_HEIGHT    0 = older versions keep working; else the block at which they stop
@@ -17,6 +21,17 @@
 #                 later offer, so that wallets that were off for a while learn it too.
 # Then copy the contents of OUT_DIR to <data-dir>/updates/ on every node (program files first, `manifest` last).
 set -euo pipefail
+if [ "${1:-}" = refresh ]; then
+  if [ $# != 4 ] || [ ! -f "$2" ] || [ -e "$3" ]; then echo "usage: make_update.sh refresh OLD_MANIFEST NEW_MANIFEST SIGNING_KEY (NEW_MANIFEST must not exist)"; exit 1; fi
+  W=$(mktemp -d)
+  sed '/^-----BEGIN SSH SIGNATURE-----$/,$d' "$2" > "$W/old"; sed -n '/^-----BEGIN SSH SIGNATURE-----$/,$p' "$2" > "$W/old.sig"
+  echo "release $(ssh-keygen -y -f "$4")" > "$W/signer"
+  ssh-keygen -Y verify -f "$W/signer" -I release -n latens-update -s "$W/old.sig" < "$W/old" || { echo "STOP: $2 was not signed with this key, or it was changed"; exit 1; }
+  awk -v d="$(date -u +%Y-%m-%d)" '$1 != "date" { print } $1 == "version" { print "date " d }' "$W/old" > "$W/offer"
+  ssh-keygen -Y sign -f "$4" -n latens-update "$W/offer"
+  [ "$(cat "$W/offer" "$W/offer.sig" | wc -c)" -le 16384 ] || { echo "STOP: the offer is longer than wallets accept (16 KiB)"; exit 1; }
+  cat "$W/offer" "$W/offer.sig" > "$3"; cat "$W/offer"; exit 0
+fi
 V=$1; Z=$2; PRE=$3; BIN=$4; OUT=$5; KEY=$6; NOTES=$7; MIN=${8:-0}; FULL=${9:-}; PREV=${10:-}
 case "$FULL" in ""|full|tor) ;; *) echo "STOP: \"$FULL\" must be full, tor or left out"; exit 1;; esac
 if [ -n "$PREV" ]; then
@@ -85,7 +100,7 @@ aux $os $(wc -c < "$new/$f" | tr -d ' ') $h $f"
   done <<< "$list"
 done
 [ -n "$FILES" ] || { echo "STOP: no zips found"; exit 1; }
-{ echo "latens-update-v1"; echo "genesis $GID"; echo "version $V"; echo "min_height $MIN"
+{ echo "latens-update-v1"; echo "genesis $GID"; echo "version $V"; echo "date $(date -u +%Y-%m-%d)"; echo "min_height $MIN"
   if [ -n "$FULL" ]; then echo "full yes"; fi
   if [ -n "$REVOKE" ]; then echo "revoke $REVOKE"; fi
   echo "notes $NOTES$FILES$AUX"; } > "$W/offer"

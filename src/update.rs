@@ -17,10 +17,15 @@
 //!   The main key can't revoke anything.
 //!
 //! What a node (or whoever runs it) can do: hide an update or a revocation from you. Nothing more.
+//! So that this can't go on unnoticed, offers carry the day they were signed, and the wallet says so
+//! when it has seen nothing newly signed for QUIET_DAYS (`quiet_days`). That is a message, no more: an old
+//! offer is still used if it is newer than this program, a revocation never runs out, and no date (or
+//! wrong clock) ever stops a payment or an update.
 //!
 //! Lines added in v0.9.12 (v0.9.11 skips lines it does not know):
 //!   revoke <base64 of the ssh public key>
 //!   aux <platform> <size> <sha256> <path>     a bundled Tor file (swap.rs says which are allowed)
+//!   date <YYYY-MM-DD>                         the day (UTC) it was signed
 //!
 //! Node side: put `manifest` and the program files (each named by its SHA-256) into
 //! `<data-dir>/updates/` (see packaging/make_update.sh). No restart needed.
@@ -40,6 +45,13 @@ const MAX_PROGRAM: u64 = 100 * 1024 * 1024;
 /// All bundled Tor files of one platform together (today: 70 MB on Linux, 130 MB on macOS).
 const MAX_AUX_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_AUX_FILES: usize = 64;
+/// Days without a newly signed offer (for any version, this one too) before the wallet mentions it.
+const QUIET_DAYS: u64 = 60;
+/// How that message starts (the app shows it as it is).
+pub const NO_NEWS: &str = "No update news for";
+const DAY: u64 = 86_400;
+/// 2026-12-29. A clock that shows an earlier time is wrong.
+const CLOCK_FLOOR: u64 = 1_798_502_400;
 /// `GetUpdate.item` for the manifest itself.
 pub const MANIFEST_ITEM: [u8; 32] = [0u8; 32];
 
@@ -271,6 +283,25 @@ pub struct Manifest {
     aux: Vec<(String, Option<Aux>)>,
     /// Keys named in `revoke` lines. Only looked at in `ReleaseKeys::revokes_main`.
     revoke: Vec<[u8; 32]>,
+    /// When it was signed (Unix seconds, start of the day). Only looked at in `quiet_days`.
+    date: Option<u64>,
+}
+
+/// "2026-12-29" -> Unix seconds at 00:00 UTC
+fn parse_date(v: &str) -> Option<u64> {
+    let w: Vec<&str> = v.trim().split('-').collect();
+    let [y, m, d] = w[..] else { return None };
+    if (y.len(), m.len(), d.len()) != (4, 2, 2) || !w.concat().bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d): (u64, u64, u64) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    if y < 1970 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // (days since 1970, with the year starting in March)
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1;
+    Some(days.checked_sub(719_468)? * DAY)
 }
 
 /// "0.9.11" / "0.10.0-dev" -> (0, 9, 11)
@@ -313,10 +344,11 @@ impl Manifest {
             files: Vec::new(),
             aux: Vec::new(),
             revoke: Vec::new(),
+            date: None,
         };
         for l in lines.filter(|l| !l.trim().is_empty()) {
             let (k, v) = match l.split_once(' ') {
-                None if matches!(l, "revoke" | "aux") => (l, ""),
+                None if matches!(l, "revoke" | "aux" | "date") => (l, ""),
                 kv => kv?,
             };
             match k {
@@ -338,6 +370,7 @@ impl Manifest {
                 }
                 // a broken line is skipped: it must not take the rest of the offer with it
                 "revoke" => m.revoke.extend(parse_key_blob(v).map(|k| k.to_bytes())),
+                "date" => m.date = parse_date(v),
                 "aux" => {
                     let (p, rest) = v.split_once(' ').unwrap_or((v, ""));
                     m.aux.push((p.to_string(), parse_aux(p, rest)));
@@ -420,6 +453,14 @@ pub fn manifest_path(dir: &Path) -> PathBuf {
 pub fn revocation_path(dir: &Path) -> PathBuf {
     dir.join("revocation")
 }
+/// The most recently signed offer seen so far, for any version (the whole signed manifest).
+fn news_path(dir: &Path) -> PathBuf {
+    dir.join("news")
+}
+/// Made at the first check; its time is where counting starts if no dated offer was ever seen.
+fn first_check_path(dir: &Path) -> PathBuf {
+    dir.join("first-check")
+}
 fn part_path(dir: &Path) -> PathBuf {
     dir.join("latens.part")
 }
@@ -438,8 +479,45 @@ async fn fetch(s: &mut net::Session, item: [u8; 32], offset: u64) -> io::Result<
     }
 }
 
+/// The day a manifest was signed, if a key we trust signed it for this network. Days that have not come
+/// yet don't count (a slip of the signer must not silence the message for years).
+fn signed_day(raw: &[u8], trust: &Trust, genesis: &str, now: u64) -> Option<u64> {
+    Manifest::open(raw, trust).ok().filter(|m| m.genesis == genesis)?.date.filter(|d| *d <= now.saturating_add(2 * DAY))
+}
+
+/// Remembers the most recently signed offer in `raws`, also when it is for the version we have. Problems
+/// are ignored: all that hangs on this is a message.
+fn note_news(raws: &[Vec<u8>], dir: &Path, genesis: &str, keys: &ReleaseKeys, now: u64) {
+    if now < CLOCK_FLOOR || std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = std::fs::OpenOptions::new().write(true).create_new(true).open(first_check_path(dir));
+    let trust = keys.trust(dir, genesis);
+    let day = |raw: &[u8]| signed_day(raw, &trust, genesis, now);
+    let known = read_small(&news_path(dir)).and_then(|r| day(&r));
+    if let Some((d, raw)) = raws.iter().filter_map(|r| Some((day(r)?, r))).max_by_key(|x| x.0) {
+        if known.map_or(true, |k| d > k) {
+            let _ = swap::write_atomic(&news_path(dir), raw);
+        }
+    }
+}
+
+/// Days since the newest signed offer we have seen (or since the first check). None = can't say.
+fn quiet_days(dir: &Path, genesis: &str, keys: &ReleaseKeys, now: u64) -> Option<u64> {
+    let since = read_small(&news_path(dir)).and_then(|r| signed_day(&r, &keys.trust(dir, genesis), genesis, now)).or_else(|| {
+        let t = std::fs::metadata(first_check_path(dir)).ok()?.modified().ok()?;
+        t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()).filter(|t| *t >= CLOCK_FLOOR)
+    })?;
+    Some(now.saturating_sub(since) / DAY)
+}
+
+fn no_news(dir: &Path, genesis: &str, keys: &ReleaseKeys, now: u64) -> Option<String> {
+    let days = quiet_days(dir, genesis, keys, now).filter(|d| *d >= QUIET_DAYS)?;
+    Some(format!("{NO_NEWS} {days} days. That can be normal, but check latensnetwork.com for a newer version. Your wallet works as usual."))
+}
+
 /// Asks the nodes for an update offer; keeps the newest valid one that applies to us in `dir`.
-/// Err only when no node could be asked at all.
+/// Err when no node could be asked at all, or (NO_NEWS) when nothing newly signed was seen for long.
 pub async fn check(t: &Transport, peers: &[String], dir: &Path, genesis: &str, own: &str, keys: &ReleaseKeys) -> Result<Option<Manifest>, String> {
     let mut raws = Vec::new();
     let mut answered = false;
@@ -451,11 +529,16 @@ pub async fn check(t: &Transport, peers: &[String], dir: &Path, genesis: &str, o
             raws.push(raw);
         }
     }
-    if let Some((m, raw)) = best_offer(&raws, dir, genesis, own, keys) {
+    let best = best_offer(&raws, dir, genesis, own, keys);
+    let now = net::now_secs();
+    note_news(&raws, dir, genesis, keys, now);
+    if let Some((m, raw)) = best {
         std::fs::create_dir_all(dir).and_then(|_| std::fs::write(manifest_path(dir), raw)).map_err(|e| format!("could not save the update offer: {e}"))?;
         return Ok(Some(m));
     }
-    if answered {
+    if let Some(msg) = no_news(dir, genesis, keys, now) {
+        Err(msg)
+    } else if answered {
         Ok(None)
     } else {
         Err("no node answered the update check".into())
@@ -739,6 +822,73 @@ pub(crate) mod tests {
         for cut in 0..good.len() - 1 {
             assert!(Manifest::open(&good[..cut], &only(vk)).is_err(), "{cut}");
         }
+    }
+
+    #[test]
+    fn dates() {
+        for (s, t) in [("1970-01-01", 0), ("2000-02-29", 951_782_400), ("2000-03-01", 951_868_800), ("2026-12-29", CLOCK_FLOOR), ("2100-03-01", 4_107_542_400)] {
+            assert_eq!(parse_date(s), Some(t), "{s}");
+        }
+        for s in ["", "2026", "2026-13-01", "2026-00-10", "2026-01-32", "2026-1-1", "+026-01-01", "1969-12-31", "2026-01-01-01", "x"] {
+            assert_eq!(parse_date(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn long_silence_is_mentioned_and_stops_nothing() {
+        let d = tmp("quiet");
+        let (main, backup) = (SigningKey::from_bytes(&[7; 32]), SigningKey::from_bytes(&[8; 32]));
+        let keys = ReleaseKeys::new(main.verifying_key(), Some(backup.verifying_key()));
+        let dated = |version: &str, date: &str, k: &SigningKey| sign(&offer(version, b"new").replace("min_height", &format!("date {date}\nmin_height")), k, NAMESPACE);
+        let day = |s: &str| parse_date(s).unwrap();
+        let quiet = |now: u64| quiet_days(&d, "aa11", &keys, now);
+        let note = |raw: Vec<u8>, now: u64| note_news(&[raw], &d, "aa11", &keys, now);
+
+        // a clock that is years behind starts nothing
+        note_news(&[], &d, "aa11", &keys, 1_000);
+        assert_eq!(quiet(day("2030-01-01")), None);
+        // nodes that only ever say "none": counted from the first check
+        note_news(&[], &d, "aa11", &keys, day("2027-01-01"));
+        let first = std::fs::metadata(first_check_path(&d)).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!((quiet(first), quiet(first + 61 * DAY)), (Some(0), Some(61)));
+        assert!(no_news(&d, "aa11", &keys, first + 59 * DAY).is_none());
+        assert!(no_news(&d, "aa11", &keys, first + 60 * DAY).unwrap().starts_with("No update news for 60 days"));
+        std::fs::remove_file(first_check_path(&d)).unwrap();
+
+        // the version we already have counts as news; an older copy of it, another network, another signer,
+        // an undated or broken line and a day far ahead do not
+        let now = day("2027-06-01");
+        note(dated("0.9.12", "2027-05-01", &main), now);
+        assert_eq!(quiet(now), Some(31));
+        note(dated("0.9.12", "2027-04-01", &main), now);
+        note(dated("0.9.12", "2027-05-20", &SigningKey::from_bytes(&[9; 32])), now);
+        note(dated("0.9.12", "2099-01-01", &main), now);
+        note(dated("0.9.12", "soon", &main), now);
+        note(sign(&offer("0.9.12", b"new"), &main, NAMESPACE), now);
+        note(sign(&String::from_utf8(dated("0.9.12", "2027-05-20", &main)).unwrap().split(SIG_BEGIN).next().unwrap().replace("aa11", "bb22"), &main, NAMESPACE), now);
+        assert_eq!(quiet(now), Some(31));
+        // a clock that is behind says nothing; one that is ahead only gets the message
+        assert_eq!(quiet(day("2027-04-30")), Some(0));
+        assert!(no_news(&d, "aa11", &keys, day("2040-01-01")).is_some());
+
+        // an old offer is still an offer, and an old revocation still counts
+        let old = [dated("0.9.13", "2020-01-01", &main)];
+        assert_eq!(best_offer(&old, &d, "aa11", "0.9.12", &keys).unwrap().0.version, "0.9.13");
+        let line = format!("date 2020-01-01\nrevoke {}\nmin_height", {
+            let mut b = Vec::new();
+            put_str(&mut b, b"ssh-ed25519");
+            put_str(&mut b, main.verifying_key().as_bytes());
+            b64_enc(&b)
+        });
+        let revoked = [sign(&offer("0.9.1", b"new").replace("min_height", &line), &backup, NAMESPACE)];
+        assert!(best_offer(&revoked, &d, "aa11", "0.9.12", &keys).is_none());
+        assert!(keys.trust(&d, "aa11").main_revoked);
+        // from then on only the backup key brings news
+        note(dated("0.9.13", "2027-05-31", &main), now);
+        assert_eq!(read_small(&news_path(&d)).and_then(|r| signed_day(&r, &keys.trust(&d, "aa11"), "aa11", now)), None);
+        note(dated("0.9.13", "2027-05-31", &backup), now);
+        assert_eq!(quiet(now), Some(1));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1062,7 +1212,7 @@ pub(crate) mod tests {
     #[test]
     fn v0911_wallets_still_read_new_offers() {
         let vk = main_key().verifying_key();
-        let more = format!("full yes\nrevoke {}\n{}{}", pub_blob(&main_key()), aux_line("linux-x64", "tor/tor", b"t"), aux_line("macos", "tor-aarch64/tor/tor", b"t"));
+        let more = format!("full yes\ndate 2026-12-29\nrevoke {}\n{}{}", pub_blob(&main_key()), aux_line("linux-x64", "tor/tor", b"t"), aux_line("macos", "tor-aarch64/tor/tor", b"t"));
         let raw = signed(&(offer("0.9.13", b"new") + &more), &main_key());
         let m = v0911::Manifest::open(&raw, &vk).unwrap();
         assert!(m.full && m.applies("aa11", "0.9.11"), "told to get the whole download");

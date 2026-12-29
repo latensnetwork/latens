@@ -568,6 +568,10 @@ fn start_update(sh: &Arc<Shared>, download: bool) -> bool {
                     u.offer = None;
                     u.message = "You have the newest version.".into();
                 }
+                Err(e) if e.starts_with(crate::update::NO_NEWS) => {
+                    u.offer = None;
+                    u.message = e;
+                }
                 Err(_) => {
                     u.failed = true;
                     u.message = "Could not check for updates right now.".into();
