@@ -1451,6 +1451,8 @@ mod action_tests {
             assert_eq!(go(&format!("--key k --genesis g --peer p send --to a --amount 1 --fee 0.1 --invoice {id}")).unwrap(), "send");
             assert_eq!(go(&format!("--key {id} --cache {id} balance")).unwrap(), "balance");
             assert!(go(&format!("--key k send --to a {id}")).is_err(), "two actions");
+            assert_eq!(go(&format!("--key k send --to a --fee 1 --amount {id}")).unwrap(), "send");
+            assert_eq!(go(&format!("--key k verify-receipt --to a --proof {id}")).unwrap(), "verify-receipt");
         }
         assert_eq!(go("--key k received --json --invoice x").unwrap(), "received");
         assert_eq!(go("--clearnet-allow-private receipt --last --to a").unwrap(), "receipt");

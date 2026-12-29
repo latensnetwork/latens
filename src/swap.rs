@@ -149,10 +149,14 @@ pub fn drop_staged(dir: &Path) {
 /// None = another one is at it.
 pub fn lock(dir: &Path) -> Option<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("lock")).ok()?;
-    match f.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => None,
-        _ => Some(f), // (a disk that can't lock files must not stop updates)
+    // A program being started holds a copy of our open files for a moment, so ask a few times.
+    for _ in 0..20 {
+        match f.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            _ => return Some(f), // (a disk that can't lock files must not stop updates)
+        }
     }
+    None
 }
 
 fn sync_dir(d: &Path) {
