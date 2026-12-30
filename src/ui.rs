@@ -34,6 +34,8 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024;
 /// Re-check the balance this often while connected.
 const AUTO_REFRESH: Duration = Duration::from_secs(120);
+/// The same while a payment is on its way (each check also sends it again if it is in no block yet).
+const PENDING_REFRESH: Duration = Duration::from_secs(45);
 
 /// One overlay network as the page shows it.
 pub struct NetStatus {
@@ -225,12 +227,12 @@ pub fn form_value(body: &str, key: &str) -> Option<String> {
 pub fn summarize_send(ok: bool, out: &str) -> (bool, String) {
     let find = |needle: &str| out.lines().find(|l| l.contains(needle)).map(|l| l.trim().to_string());
     if find("submitted into the Dandelion stem").is_some() {
-        return (true, "Sent. It is pending until it is mined into a block (about a minute).".into());
+        return (true, "Sent. It is on its way into a block (about a minute). Keep Latens open until it no longer says \"pending\".".into());
     }
     if find("tx saved to the outbox").is_some() {
         return (
             true,
-            "Saved, not sent yet. You are offline, so Latens will send it the next time it reaches the network.".into(),
+            "Saved, but not confirmed yet: the network did not answer. Latens keeps trying while it is open, so leave it open. Don't send it again.".into(),
         );
     }
     if let Some(l) = out.lines().rev().find_map(|l| l.trim().strip_prefix("error: ").map(str::to_string)) {
@@ -444,6 +446,11 @@ fn start_job(sh: &Arc<Shared>, kind: &'static str, args: Vec<String>) -> bool {
         st.job = match kind {
             "send" => {
                 let (ok, message) = summarize_send(ok, &out);
+                // This payment was saved after the balance line was printed, so count it in: the page must say
+                // "pending" (and warn before stopping) from now on, not only after the next check.
+                if let Some(b) = st.balance.as_mut().filter(|_| ok) {
+                    b.pending += 1;
+                }
                 st.stale = true;
                 Job { kind, running: false, ok, message }
             }
@@ -543,7 +550,8 @@ fn auto_refresh_loop(sh: Arc<Shared>) {
         let connected = (sh.cfg.networks)().iter().any(|n| n.state == 1);
         let due = {
             let st = sh.st.lock().unwrap();
-            st.stale || st.balance_at.map_or(true, |t| t.elapsed() >= AUTO_REFRESH)
+            let every = if st.balance.as_ref().is_some_and(|b| b.pending > 0) { PENDING_REFRESH } else { AUTO_REFRESH };
+            st.stale || st.balance_at.map_or(true, |t| t.elapsed() >= every)
         };
         if connected && due {
             sh.st.lock().unwrap().stale = false;
@@ -940,7 +948,7 @@ mod tests {
         let (ok, m) = summarize_send(true, "[wallet] submitted into the Dandelion stem (tier 3 tor ok x1); pending until mined");
         assert!(ok && m.starts_with("Sent."));
         let (ok, m) = summarize_send(true, "[wallet] offline: tx saved to the outbox and will be submitted next time you're online");
-        assert!(ok && m.starts_with("Saved, not sent"));
+        assert!(ok && m.starts_with("Saved, but not confirmed") && m.contains("Don't send it again"));
         let (ok, m) = summarize_send(false, "error: InsufficientFunds");
         assert!(!ok && m.contains("Not enough"));
         let (ok, _) = summarize_send(false, "");
@@ -1038,6 +1046,23 @@ mod rt1_poc {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// From the moment a payment is sent the page counts it as pending (it warns before stopping then).
+    #[test]
+    fn a_sent_payment_is_pending_at_once() {
+        for (end, want) in [
+            ("[wallet] submitted into the Dandelion stem (tier 3 tor ok x1); pending until mined\n", 1),
+            ("[wallet] offline: tx saved to the outbox and will be submitted next time you're online\n", 1),
+            ("error: InsufficientFunds\n", 0),
+        ] {
+            let mut sh = shared(Arc::default(), 1);
+            Arc::get_mut(&mut sh).unwrap().cfg.wallet =
+                Box::new(move |_: &[String]| (want == 1, format!("[wallet] online | height 9 | balance 3 LTNS | pending sends 0\n{end}")));
+            assert!(start_job(&sh, "send", vec!["send".into()]));
+            wait_idle(&sh);
+            assert_eq!(sh.st.lock().unwrap().balance.as_ref().unwrap().pending, want);
         }
     }
 

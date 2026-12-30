@@ -1092,6 +1092,7 @@ mod hybrid_e2e {
     use crate::net::{self, Node, NodeConfig};
     use crate::transport::TransportConfig;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1184,6 +1185,61 @@ mod hybrid_e2e {
 
     fn client_transport(socks: SocketAddr) -> net::Transport {
         net::Transport::new(TransportConfig { i2p_socks: None, yggdrasil: false, tor_socks: Some(socks), ..TransportConfig::default() })
+    }
+
+    /// A peer that hangs up on its first `deaf` connections without reading, then behaves (GetTip gets a Tip).
+    /// Counts the txs it really read.
+    async fn flaky_peer(deaf: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, got) = (l.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let seen = got.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                n += 1;
+                if n <= deaf {
+                    continue; // dropped: what the wallet wrote is lost
+                }
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    while let Ok((m, _)) = net::read_msg(&mut s).await {
+                        match m {
+                            Msg::Stem { .. } => drop(seen.fetch_add(1, Ordering::SeqCst)),
+                            Msg::GetTip => net::write_msg(&mut s, &Msg::Tip { height: 1, hash: [0; 32] }).await.unwrap(),
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+        (socks_proxy(addr).await, got)
+    }
+
+    /// Dec 29, 2026: v0.9.11 said "sent" as soon as it had written a payment to the socket. No node had it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_payment_counts_as_sent_only_when_a_peer_has_read_it() {
+        let tx = ZKTransaction {
+            anchor: [1; 32],
+            nullifiers: [[2; 32], [3; 32]],
+            output_commitments: [[4; 32], [5; 32]],
+            memos: [vec![7; 88], vec![8; 88]],
+            serialized_proof: vec![9; 128],
+            priority_fee: 1_000_000,
+        };
+        let peers = [onion('a'), onion('b'), onion('c')];
+        // the first two peers lose it: the wallet notices and the third one gets it
+        let (socks, got) = flaky_peer(2).await;
+        net::submit_tx(&client_transport(socks), &peers, &tx).await.unwrap();
+        assert_eq!(got.load(Ordering::SeqCst), 1);
+        // nobody reads it: that is an error, never "sent"
+        let (socks, got) = flaky_peer(99).await;
+        assert!(net::submit_tx(&client_transport(socks), &peers, &tx).await.is_err());
+        assert_eq!(got.load(Ordering::SeqCst), 0);
+        // a real node confirms too
+        let w = world();
+        let (socks, _) = start_node(mock_chain(&w), false).await;
+        net::submit_tx(&client_transport(socks), &peers[..1], &tx).await.unwrap();
     }
 
     fn grow(w: &World, c: &mut Blockchain, n: usize) {

@@ -677,7 +677,10 @@ footer { margin-top: 26px; }
   $("vk-copy").addEventListener("click", function () { copy($("vk-out").textContent, this); });
 
   $("quit").addEventListener("click", function () {
-    if (!window.confirm("Stop Latens on this computer?")) return;
+    var sending = S.job && S.job.running && S.job.kind === "send", waiting = S.balance && S.balance.pending > 0;
+    if (!window.confirm(sending || waiting
+      ? "A payment is still on its way. If you stop now, it may only arrive after you open Latens again. It is saved, so don't send it a second time.\n\nStop anyway?"
+      : "Stop Latens on this computer?")) return;
     S.stopped = true;
     api("POST", "/api/quit").then(function () {}, function () {});
     $("app").innerHTML = "";
