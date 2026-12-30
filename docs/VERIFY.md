@@ -111,11 +111,18 @@ yggstack contains folder names of its own project's build computer (`/home/runne
 
 If a macOS program from another project has no valid signature for Apple Silicon, the build adds a local ("ad-hoc") one. That changes the file, so its new SHA-256 is written in `third-party-macos.txt` as well.
 
-## Backup release key (reserved, NOT ACTIVE)
+## Backup release key
 
-This section is reserved for a second signing key, to be used only if the main one is lost or stolen. **There is no active backup key today.** It becomes active only when its public key is in this repository, in `docs/release-signing/`, and its fingerprint is written here. Until then, treat anything signed with a "backup" or "new" Latens key as fake, whoever sends it.
+A second key, made on 2026-12-29 and kept offline, for the day the main key is lost or stolen. Its public half is `docs/release-signing/latens-release-backup.pub`.
 
-Fingerprint: none yet.
+Fingerprint: `SHA256:TBfpw/7HykSqwtpf6OWrtW3MfLAAJlmvosMSaFt07Sk`
+
+- **Normal releases are signed with the main key**, and `allowed_signers` lists only that one. If we ever have to use the backup key, we will say so and why, here and on latensnetwork.com.
+- **The wallet knows both keys since v0.9.12.** An update signed by either counts. The backup key can also take the main key out of use for good; the main key can't do that to anything.
+- **Versions up to v0.9.11 don't know the backup key.** They would keep trusting a stolen main key, so update by hand if we ever announce that.
+- Your copy tells you which keys it has: `./latens update-keys`
+
+Treat anything signed with any other "backup" or "new" Latens key as fake, whoever sends it.
 
 ## What this does not give you yet
 
