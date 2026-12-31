@@ -347,8 +347,8 @@ footer { margin-top: 26px; }
     var wait = nets.some(function (n) { return n.state === 0; });
     var s = $("status");
     if (any) s.textContent = "";
-    else if (wait) s.textContent = "Reaching the network. The first connection can take a few minutes. The host's Latens window must be open.";
-    else s.textContent = "No host answered. Check that the host's Latens window is open, then restart this app.";
+    else if (wait) s.textContent = "Reaching the network. The first connection can take a few minutes.";
+    else s.textContent = "Not connected, so your balance may be out of date. Quit Latens and start it again. Your coins are safe.";
   }
 
   function renderBalance() {

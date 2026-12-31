@@ -176,7 +176,8 @@ fn forced_bundled() -> bool {
     std::env::var_os("LATENS_BUNDLED_NETS").is_some()
 }
 
-/// Uses a running Tor if there is one, else starts the bundled one.
+/// Uses the system's Tor or Tor Browser's if one runs, else starts our own. Another Latens's Tor is only used when
+/// ours does not start (the same folder opened twice: its files are in use).
 fn tor_for(data: &Path, role: &str, onion: Option<(SocketAddr, PathBuf)>, bridges: Bridges) -> Result<(SocketAddr, Option<String>), String> {
     if onion.is_none() && std::env::var_os("LATENS_BUNDLED_TOR").is_none() {
         if let Some(a) = managed_tor::running_tor() {
@@ -196,7 +197,17 @@ fn tor_for(data: &Path, role: &str, onion: Option<(SocketAddr, PathBuf)>, bridge
         bridge_lines: bridge_lines(),
         timeout: Duration::from_secs(300),
     };
-    managed_tor::start_with_fallback(&bin, o).map(|t| t.detach()).map_err(|e| format!("could not connect to Tor: {e}"))
+    let shared = if o.onion_target.is_none() { mn::running(managed_tor::MANAGED_SOCKS_PORT) } else { None };
+    match managed_tor::start_with_fallback(&bin, o) {
+        Ok(t) => Ok(t.detach()),
+        Err(e) => match shared {
+            Some(a) => {
+                println!("[tor] using the Tor of the other Latens running at {a}");
+                Ok((a, None))
+            }
+            None => Err(format!("could not connect to Tor: {e}")),
+        },
+    }
 }
 
 /// For networks whose firewall blocks the I2P reseed servers: a reseed bundle
@@ -206,14 +217,11 @@ fn reseed_file() -> Option<PathBuf> {
     [base.join("latens-data").join("i2p-reseed.su3"), base.join("network").join("i2p-reseed.su3")].into_iter().find(|p| p.is_file())
 }
 
-/// I2P: reuse another Latens's router (wallet on the host's computer), else start ours.
+/// I2P: our own router, so it lives as long as we do. Another Latens's router stops when that one quits (Dec 31,
+/// 2026: a wallet that had borrowed one stopped syncing and still said "connected"), so it is only used when ours
+/// does not start (the same folder opened twice).
 fn i2p_for(data: &Path, role: &str, server: Option<(SocketAddr, PathBuf)>) -> Result<mn::Started, String> {
-    if server.is_none() && !forced_bundled() {
-        if let Some(a) = mn::running(mn::MANAGED_I2P_PORT) {
-            println!("[i2p] using the I2P router already running at {a}");
-            return Ok(mn::Started { socks: a, address: None });
-        }
-    }
+    let shared = if server.is_none() { mn::running_here(&data.join(format!("i2p-{role}"))) } else { None };
     let bin = mn::bundled_i2pd().ok_or("not included in this package")?;
     let o = I2pOptions {
         data_dir: data.join(format!("i2p-{role}")),
@@ -221,7 +229,14 @@ fn i2p_for(data: &Path, role: &str, server: Option<(SocketAddr, PathBuf)>) -> Re
         keys_file: server.map(|s| s.1),
         reseed_file: reseed_file(),
     };
-    mn::start_i2p(&bin, &o).map_err(|e| e.to_string())
+    match (mn::start_i2p(&bin, &o), shared) {
+        (Ok(s), _) => Ok(s),
+        (Err(_), Some(a)) => {
+            println!("[i2p] using the I2P router of the other Latens running at {a}");
+            Ok(mn::Started { socks: a, address: None })
+        }
+        (Err(e), None) => Err(e.to_string()),
+    }
 }
 
 fn ygg_for(data: &Path, role: &str, netdir: &Path, server: Option<(SocketAddr, PathBuf)>) -> Result<mn::Started, String> {
@@ -248,7 +263,7 @@ struct Net {
     socks: Option<SocketAddr>,
     /// Why it isn't available (when `socks` is None).
     why: String,
-    /// 0 = still connecting, 1 = reached a host node, 2 = gave up / not used.
+    /// 0 = still connecting, 1 = reached a host node, 2 = gave up / not used, STOPPED = its program is gone.
     state: Arc<AtomicU8>,
 }
 
@@ -262,6 +277,34 @@ impl Net {
             }
         }
     }
+}
+
+/// Net state: the Tor or I2P program behind it has stopped.
+const STOPPED: u8 = 3;
+
+/// Every `every`: is the network's program still there? If not (three times in a row), the network counts as
+/// stopped instead of "connected" for ever. If it comes back (Tor Browser opened again), it is tried again.
+fn watch(net: &Net, peers: Vec<String>, every: Duration) {
+    let Some(socks) = net.socks else { return };
+    let net = net.clone();
+    std::thread::spawn(move || {
+        let mut missed = 0;
+        loop {
+            std::thread::sleep(every);
+            if managed_tor::socks_listening(socks) {
+                missed = 0;
+                if net.state.load(Ordering::SeqCst) == STOPPED {
+                    net.state.store(0, Ordering::SeqCst);
+                    probe_in_background(&net, peers.clone());
+                }
+            } else {
+                missed += 1;
+                if missed >= 3 {
+                    net.state.store(STOPPED, Ordering::SeqCst);
+                }
+            }
+        }
+    });
 }
 
 fn label(t: Tier) -> &'static str {
@@ -454,6 +497,7 @@ fn status_text(n: &Net, has_peers: bool) -> String {
         (None, _) => format!("not available ({})", n.why),
         (Some(_), 1) => "connected".into(),
         (Some(_), 0) => "still connecting...".into(),
+        (Some(_), STOPPED) => "stopped. Quit Latens and start it again; your coins are safe".into(),
         (Some(_), _) if !has_peers => "running (the host has no address on this network)".into(),
         (Some(_), _) => "running, but no host node answered".into(),
     }
@@ -700,6 +744,7 @@ fn join(args: &[String]) {
     }
     for n in &nets {
         probe_in_background(n, peers_of(&peers, n.tier));
+        watch(n, peers_of(&peers, n.tier), Duration::from_secs(30));
     }
     // Default: the wallet app in the browser (it shows the connection live, so there is no
     // need to wait here). `--text` keeps the old text menu below.
@@ -715,7 +760,7 @@ fn join(args: &[String]) {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(6 * 60) {
         let st: Vec<u8> = nets.iter().map(|n| n.state.load(Ordering::SeqCst)).collect();
-        if st.contains(&1) || st.iter().all(|s| *s == 2) {
+        if st.contains(&1) || st.iter().all(|s| *s >= 2) {
             break;
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -786,6 +831,31 @@ fn join(args: &[String]) {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+
+    /// A network whose program is gone must not stay "connected" (the wallet would silently stop syncing).
+    #[test]
+    fn a_stopped_router_is_noticed() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let net = Net::new(Tier::I2p, Ok(at));
+        net.state.store(1, Ordering::SeqCst);
+        watch(&net, vec!["x:1".into()], Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(net.state.load(Ordering::SeqCst), 1, "still there");
+        drop(l);
+        let t = Instant::now();
+        while net.state.load(Ordering::SeqCst) != STOPPED && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(status_text(&net, true).starts_with("stopped"));
+        // back again: no longer "stopped"
+        let _l = std::net::TcpListener::bind(at).unwrap();
+        let t = Instant::now();
+        while net.state.load(Ordering::SeqCst) == STOPPED && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(net.state.load(Ordering::SeqCst), STOPPED);
+    }
 
     #[test]
     fn the_claim_only_ever_gets_tors_port() {

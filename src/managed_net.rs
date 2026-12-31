@@ -257,6 +257,14 @@ pub fn bundled_yggstack() -> Option<PathBuf> {
     arch_names().into_iter().map(|a| d.join(format!("yggstack{a}{ext}"))).find(|p| p.is_file())
 }
 
+/// In a router's data dir: the SOCKS port it was last started with.
+const PORT_FILE: &str = "socks-port";
+
+/// The router of this same data dir, if it is running (the same Latens folder opened twice).
+pub fn running_here(data_dir: &Path) -> Option<SocketAddr> {
+    running(std::fs::read_to_string(data_dir.join(PORT_FILE)).ok()?.trim().parse().ok()?)
+}
+
 /// An already-running Latens-managed router (e.g. the host's, on the host's computer).
 pub fn running(port: u16) -> Option<SocketAddr> {
     let a = SocketAddr::from(([127, 0, 0, 1], port));
@@ -370,7 +378,9 @@ pub struct Started {
 /// destinations are built in the background (a first start can take a few minutes).
 pub fn start_i2p(bin: &Path, o: &I2pOptions) -> io::Result<Started> {
     std::fs::create_dir_all(o.data_dir.join("tunnels.d"))?;
-    let port = free_port(MANAGED_I2P_PORT);
+    // A wallet takes any free port: with a fixed one, two wallets started at the same moment both saw it free and
+    // the second one ended up on the first one's router. The number is kept for a second start of the same folder.
+    let port = if o.server_target.is_some() { free_port(MANAGED_I2P_PORT) } else { free_port(0) };
     let conf = o.data_dir.join("i2pd.conf");
     if !conf.exists() {
         std::fs::write(&conf, "# options are passed on the command line by latens quickstart\n")?;
@@ -389,6 +399,7 @@ pub fn start_i2p(bin: &Path, o: &I2pOptions) -> io::Result<Started> {
     let id = spawn(&mut cmd, "i2pd")?;
     let socks = SocketAddr::from(([127, 0, 0, 1], port));
     wait_listening(socks, id, Duration::from_secs(30), "i2pd")?;
+    let _ = std::fs::write(o.data_dir.join(PORT_FILE), port.to_string());
     let mut address = None;
     if o.server_target.is_some() {
         let t = Instant::now();

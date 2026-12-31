@@ -2,7 +2,7 @@
 //!
 //! The release packages ship the official Tor Expert Bundle next to the `latens` binary
 //! (`tor/` or `tor-<arch>/`). `quickstart` uses an already-running Tor if there is one
-//! (9050 = system tor, 9150 = Tor Browser, 9055 = another Latens), otherwise it starts
+//! (9050 = system tor, 9150 = Tor Browser), otherwise it starts
 //! the bundled one with a generated torrc:
 //!   * SocksPort on loopback only, its own DataDirectory,
 //!   * `__OwningControllerProcess <our pid>`: tor exits by itself when Latens exits
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 /// Latens's own SOCKS port for a bundled tor, so a second Latens process can reuse it.
 pub const MANAGED_SOCKS_PORT: u16 = 9055;
-pub const KNOWN_SOCKS_PORTS: [u16; 3] = [9050, 9150, MANAGED_SOCKS_PORT];
+/// A Tor that is not ours: the system's, or Tor Browser's.
+pub const KNOWN_SOCKS_PORTS: [u16; 2] = [9050, 9150];
 
 /// Snowflake bridge lines (from the Tor Expert Bundle 16.0.1 pt_config.json). Used only if
 /// the bundle's own pt_config.json can't be read.
@@ -133,7 +134,8 @@ pub fn socks_listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// A Tor SOCKS port that's already up (system tor, Tor Browser, or another Latens).
+/// A Tor SOCKS port that's already up (system tor or Tor Browser). Not another Latens's: that one stops
+/// when its owner quits, and the borrower would be left without a connection.
 pub fn running_tor() -> Option<SocketAddr> {
     KNOWN_SOCKS_PORTS
         .iter()
@@ -165,8 +167,9 @@ pub fn bundled_tor() -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// `preferred` if it is free, else (or for 0) any free port.
 pub fn free_port(preferred: u16) -> u16 {
-    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+    if preferred != 0 && TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
         return preferred;
     }
     TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(preferred)
