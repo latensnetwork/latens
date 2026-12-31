@@ -38,8 +38,7 @@ overlay networks: the official Tor Expert Bundle 16.0.4, the i2pd 3.0.0 I2P rout
 yggstack 1.0.6 (userspace Yggdrasil, no admin rights or TUN device; used for hosting, not by the
 wallet). **The Windows package is Tor only** since v0.9.6, because Windows antivirus programs flag
 the I2P program. Unzip, start **Start Latens**, and `latens quickstart` starts the bundled networks
-the wallet uses (or reuses a running Tor/Tor Browser, or the host's own routers on the same
-computer), creates a wallet, probes the host node over each network in parallel, and opens the
+the wallet uses (or a system Tor / Tor Browser that is already running), creates a wallet, probes the host node over each network in parallel, and opens the
 wallet in your browser (balance / send / receive / network status). Each wallet action uses the
 networks that have reached a host node. If a direct Tor connection doesn't finish, it retries
 through Snowflake bridges automatically.
@@ -93,7 +92,7 @@ What was tested, how, and what has *not* been done yet: [TESTING.md](TESTING.md)
 
 How to check the downloads (signed checksums, what is inside each zip, building it yourself): [docs/VERIFY.md](docs/VERIFY.md).
 
-v0.9.12 builds with `cargo build --release`, and `cargo test --release` runs 185 tests (one sends real
+v0.9.12 builds with `cargo build --release`, and `cargo test --release` runs 191 tests (one sends real
 LAN multicast, so it fails where that is blocked). The circuit fingerprint is `3c965283...dd33` (Nov 25, 2026: note tree depth 32; was `ffbeabd2...2f3c`).
 See CHANGES-RENAME.md. A live devnet run exercised every tier. Every node and wallet derives the Halo2 parameters and keys at startup (a few seconds) and
 prints a circuit fingerprint; all honest nodes print the same one. On Linux the Bluetooth build compiles libdbus from source
