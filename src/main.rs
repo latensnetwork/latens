@@ -751,7 +751,7 @@ fn run_update(args: &[String]) {
 
 /// The actions of `latens wallet`, and its options that take no value.
 const WALLET_ACTIONS: [&str; 7] = ["balance", "send", "claim", "received", "receipt", "verify-receipt", "move-all"];
-const WALLET_SWITCHES: [&str; 3] = ["--clearnet-allow-private", "--json", "--last"];
+const WALLET_SWITCHES: [&str; 4] = ["--clearnet-allow-private", "--json", "--last", "--passphrase-stdin"];
 
 /// What `latens wallet` was asked to do: the one word that is not an option or an option's value.
 /// The value after an option is never read as an action, whatever it says. Err = nothing may be done.
@@ -1484,6 +1484,9 @@ mod action_tests {
         assert_eq!(go("--key k received --json --invoice x").unwrap(), "received");
         assert_eq!(go("--clearnet-allow-private receipt --last --to a").unwrap(), "receipt");
         assert_eq!(go("--key k move-all --to a --fee 0.1").unwrap(), "move-all");
+        for line in ["--passphrase-stdin balance", "--key k balance --passphrase-stdin", "--key k send --passphrase-stdin --to a --amount 1"] {
+            assert!(go(line).is_ok(), "{line}"); // takes no value: scripts unlock protected wallets with it
+        }
         for bad in ["--key k", "--key k send --invoice", "--key k sned --to a", "-x send", "--key k send --to a extra"] {
             assert!(go(bad).is_err(), "{bad}");
         }

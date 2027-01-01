@@ -2,6 +2,7 @@
 name = "latens"
 version = "0.9.12"
 edition = "2021"
+rust-version = "1.89"   # std::fs::File::try_lock (src/swap.rs)
 authors = ["Latens Network LLC"]
 license = "MIT OR Apache-2.0"
 description = "Shielded blockchain node (transparent Halo2 proofs, no trusted setup). Mainnet Beta: NOT audited yet."

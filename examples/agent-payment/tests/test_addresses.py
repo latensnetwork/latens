@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Checks how agent_payment.py reads addresses and invoices. No network, no wallet: python3 test_addresses.py"""
+import os
+import sys
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import agent_payment as ap
 
 # The same vector is in src/wallet.rs (checked_address_vector_and_networks).
