@@ -288,8 +288,8 @@ fn protected_key_file_opens_only_with_its_passphrase() {
     let p = dir.join("p.wallet");
     let k = Keys::from_seed("protected");
     genesis::write_secret_file(&p, &k.to_bytes()).unwrap();
-    let backup = keystore::protect_file(&p, "a long test passphrase").unwrap();
-    assert!(backup.exists(), "the plain original is kept");
+    keystore::protect_file(&p, "a long test passphrase").unwrap();
+    assert!(keystore::plain_leftover(&p).is_none(), "no plain copy is kept");
     let text = std::fs::read_to_string(&p).unwrap();
     assert!(keystore::is_encrypted(&text));
     assert!(!text.contains(&hex::encode(k.to_bytes())), "the key must not appear in the protected file");
@@ -1102,6 +1102,7 @@ mod hybrid_e2e {
     use crate::net::{self, Node, NodeConfig};
     use crate::transport::TransportConfig;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1194,6 +1195,61 @@ mod hybrid_e2e {
 
     fn client_transport(socks: SocketAddr) -> net::Transport {
         net::Transport::new(TransportConfig { i2p_socks: None, yggdrasil: false, tor_socks: Some(socks), ..TransportConfig::default() })
+    }
+
+    /// A peer that hangs up on its first `deaf` connections without reading, then behaves (GetTip gets a Tip).
+    /// Counts the txs it really read.
+    async fn flaky_peer(deaf: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, got) = (l.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let seen = got.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                n += 1;
+                if n <= deaf {
+                    continue; // dropped: what the wallet wrote is lost
+                }
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    while let Ok((m, _)) = net::read_msg(&mut s).await {
+                        match m {
+                            Msg::Stem { .. } => drop(seen.fetch_add(1, Ordering::SeqCst)),
+                            Msg::GetTip => net::write_msg(&mut s, &Msg::Tip { height: 1, hash: [0; 32] }).await.unwrap(),
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+        (socks_proxy(addr).await, got)
+    }
+
+    /// Dec 29, 2026: v0.9.11 said "sent" as soon as it had written a payment to the socket. No node had it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_payment_counts_as_sent_only_when_a_peer_has_read_it() {
+        let tx = ZKTransaction {
+            anchor: [1; 32],
+            nullifiers: [[2; 32], [3; 32]],
+            output_commitments: [[4; 32], [5; 32]],
+            memos: [vec![7; 88], vec![8; 88]],
+            serialized_proof: vec![9; 128],
+            priority_fee: 1_000_000,
+        };
+        let peers = [onion('a'), onion('b'), onion('c')];
+        // the first two peers lose it: the wallet notices and the third one gets it
+        let (socks, got) = flaky_peer(2).await;
+        net::submit_tx(&client_transport(socks), &peers, &tx).await.unwrap();
+        assert_eq!(got.load(Ordering::SeqCst), 1);
+        // nobody reads it: that is an error, never "sent"
+        let (socks, got) = flaky_peer(99).await;
+        assert!(net::submit_tx(&client_transport(socks), &peers, &tx).await.is_err());
+        assert_eq!(got.load(Ordering::SeqCst), 0);
+        // a real node confirms too
+        let w = world();
+        let (socks, _) = start_node(mock_chain(&w), false).await;
+        net::submit_tx(&client_transport(socks), &peers[..1], &tx).await.unwrap();
     }
 
     fn grow(w: &World, c: &mut Blockchain, n: usize) {
@@ -1880,6 +1936,12 @@ fn payment_id_and_request_parsing() {
     assert_eq!((r.to, r.amount, r.id), (to, Some(5 * LTNS + LTNS / 2), Some(id)));
     let bare = parse_request(&format!("latens:{}", to.to_hex())).unwrap();
     assert_eq!((bare.amount, bare.id), (None, None));
+    // the short form with typo protection works in an invoice too; invoices we make carry the long address
+    let checked = to.to_checked();
+    assert_eq!(parse_request(&format!("latens:{checked}?amount=1")).unwrap().to, to.short());
+    let typo = format!("{}{}", &checked[..140], if checked.ends_with('0') { '1' } else { '0' });
+    assert!(parse_request(&format!("latens:{typo}?amount=1")).is_none());
+    assert!(req.starts_with("latens:ltnsq"));
     assert!(parse_request("latens:zz").is_none());
     assert!(parse_request(&format!("latens:{}?amount=0", to.to_hex())).is_none());
     assert!(parse_request(&format!("latens:{}?amount=1&amount=2", to.to_hex())).is_none());
@@ -2374,19 +2436,19 @@ fn long_address_round_trip_and_checks() {
     let text = a.to_text();
     assert!(text.starts_with(LONG_ADDRESS_PREFIX));
     assert!((1650..1760).contains(&text.len()), "about 1,700 characters, got {}", text.len());
-    assert_eq!(Address::parse(&text), Some(a));
-    assert_eq!(Address::parse(&format!("  {text}\n")), Some(a), "spaces around are fine");
+    assert_eq!(Address::parse(&text), Ok((a, true)));
+    assert_eq!(Address::parse(&format!("  {text}\n")), Ok((a, true)), "spaces around are fine");
     // Short form still works and is the same wallet.
-    let short = Address::parse(&a.to_hex()).unwrap();
+    let short = Address::parse(&a.to_hex()).unwrap().0;
     assert!(short.kem_pk.is_none() && short.same_wallet(&a) && short == a.short());
     // Any changed character fails the checksum (or the alphabet).
     for i in [LONG_ADDRESS_PREFIX.len(), text.len() / 2, text.len() - 1] {
         let mut b = text.clone().into_bytes();
         b[i] = if b[i] == b'2' { b'3' } else { b'2' };
-        assert!(Address::parse(std::str::from_utf8(&b).unwrap()).is_none(), "typo at {i} accepted");
+        assert!(Address::parse(std::str::from_utf8(&b).unwrap()).is_err(), "typo at {i} accepted");
     }
-    assert!(Address::parse(&text[..text.len() - 5]).is_none(), "cut short");
-    assert!(Address::parse("ltnsq").is_none());
+    assert!(Address::parse(&text[..text.len() - 5]).is_err(), "cut short");
+    assert!(Address::parse("ltnsq").is_err());
     // A payload with a correct checksum but a bad ML-KEM key is refused too.
     let mut payload = Vec::new();
     payload.extend_from_slice(&fr_to_bytes(&a.owner));
@@ -2395,7 +2457,7 @@ fn long_address_round_trip_and_checks() {
     let d = blake3::derive_key("latens long address checksum v1", &payload);
     payload.extend_from_slice(&d[..4]);
     let forged = format!("{LONG_ADDRESS_PREFIX}{}", crate::wallet::base58_encode(&payload));
-    assert!(Address::parse(&forged).is_none(), "invalid ML-KEM key refused");
+    assert!(Address::parse(&forged).is_err(), "invalid ML-KEM key refused");
 }
 
 #[test]

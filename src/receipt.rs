@@ -55,7 +55,7 @@ pub fn format_request(to: &Address, amount: Option<u64>, id: Option<&PaymentId>)
 pub fn parse_request(s: &str) -> Option<PayRequest> {
     let rest = s.trim().strip_prefix(REQUEST_PREFIX)?;
     let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let to = Address::parse(addr)?;
+    let to = Address::parse(addr).ok()?.0;
     let mut amount = None;
     let mut id = None;
     for kv in query.split('&').filter(|kv| !kv.is_empty()) {

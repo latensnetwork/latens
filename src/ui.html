@@ -158,6 +158,7 @@ footer { margin-top: 26px; }
       <span class="hint" id="hint">Show</span>
     </button>
     <p class="meta" id="meta" role="status"></p>
+    <p class="result bad" id="plain" role="status" hidden></p>
     <div class="row"><button class="btn" id="refresh" type="button">Refresh</button></div>
   </section>
 
@@ -174,6 +175,7 @@ footer { margin-top: 26px; }
       <div class="field">
         <label for="to">Send to</label>
         <textarea id="to" rows="3" spellcheck="false" placeholder="Paste their address, or an invoice that starts with latens:"></textarea>
+        <p class="help" id="to-help" hidden>This address has no typo protection. Always copy and paste it, never type it by hand.</p>
       </div>
       <div class="field">
         <label for="ref">Reference (optional)</label>
@@ -214,10 +216,13 @@ footer { margin-top: 26px; }
     <div class="row"><button class="btn primary" id="copyaddr" type="button">Copy address</button></div>
     <p class="note" id="fp-line" hidden>Fingerprint: <span class="fp" id="myfp"></span><br>If someone wants to check they have the right address, read them these 16 characters. Their wallet shows the same ones before they send.</p>
     <details class="older" id="older" hidden>
-      <summary>Paying from a wallet older than v0.10?</summary>
-      <p class="note">Older wallets can't read the long address. Give them this short one instead. It reaches the same wallet, but payments to it are protected by today's encryption only, not the quantum-safe one.</p>
+      <summary>Short address, for older wallets and the buy website</summary>
+      <p class="note">It reaches the same wallet, but payments to it are protected by today's encryption only, not the quantum-safe one. If you use it to claim free LTNS, it appears on the chain. It has no typo protection: one wrong character can be someone else's address, and the coins are gone. Always copy it, never type it.</p>
       <code class="addr" id="myshort" style="margin-top:12px"></code>
       <div class="row"><button class="btn" id="copyshort" type="button">Copy short address</button></div>
+      <p class="note">The same short address with typo protection, for people on Latens v0.9.12 or newer:</p>
+      <code class="addr" id="myaddr2" style="margin-top:12px"></code>
+      <div class="row"><button class="btn" id="copyaddr2" type="button">Copy protected short address</button></div>
     </details>
     <h3 style="margin-top:28px">Make an invoice</h3>
     <p class="note">An invoice is a note for the person paying you: your address, the amount and a reference like "trade-5". When they pay it, you can see which invoice it was.</p>
@@ -264,9 +269,9 @@ footer { margin-top: 26px; }
     <p class="note"><b>Back up your wallet file before you put money in it.</b> Copy <code>my.wallet</code> to a USB stick and keep it somewhere safe. If your wallet has a 24-word recovery phrase, keep it written on paper too. Wallets made before v0.9.8 have no phrase. Nobody can restore a lost wallet for you.</p>
     <div id="claim-block"<!--CLAIM-HIDDEN-->>
     <h3>Claim free LTNS</h3>
-    <p class="note">The first 10,000 wallets can claim 5 free LTNS. Press the button: the app gets a claim code from the Latens website, solves a small anti-bot puzzle (about half a minute), and claims for you. The 5 LTNS unlock over 4 weeks.</p>
+    <p class="note">The first 10,000 wallets can claim 5 free LTNS. Press the button: the app gets a claim code from the Latens website through Tor, solves a small anti-bot puzzle (about half a minute), and claims for you. The 5 LTNS unlock over 4 weeks.</p>
     <div class="row" style="margin-top:0"><button class="btn primary" id="cl-auto" type="button">Get my free LTNS</button></div>
-    <p class="note">Pressing it sends this wallet's address to the Latens website over the normal internet (so the website sees your connection for a moment). It keeps no list of who claimed. One free claim per connection per day.</p>
+    <p class="note">Pressing it sends this wallet's address to the Latens website, through Tor only. The website sees the address, the time and that you came through Tor, but not your internet connection. If Tor isn't running, the claim stops: it never uses the normal internet instead. The website allows one free claim per connection per day, and through Tor you share a connection with other people, so you may have to try again later.</p>
     <p class="note"><b>Privacy tip:</b> a claim shows on the public chain which address it paid. For the most privacy, make a separate wallet just for the claim, and later send the coins on to your main wallet. That send is private.</p>
     <div class="field" style="margin-top:12px">
       <label for="cl-code">Already have a claim code? Paste it here</label>
@@ -300,9 +305,17 @@ footer { margin-top: 26px; }
     <summary>Technical details</summary>
     <pre id="log">Nothing yet.</pre>
   </details>
+  <details id="about">
+    <summary>About Latens</summary>
+    <p class="note"><span id="about-ver">Latens</span>, Mainnet Beta. Not independently audited yet.</p>
+    <p class="note">Website: <code>https://latensnetwork.com</code><br>Source code: <code>https://github.com/latensnetwork/latens</code></p>
+    <p class="note">Release key fingerprint: <code id="about-keys" style="overflow-wrap:anywhere;white-space:pre-wrap"></code></p>
+    <p class="note"><b>A fake copy can show this too. Check your download before the first start: latensnetwork.com</b></p>
+  </details>
   <footer>
     <button class="link" id="quit" type="button">Quit Latens</button>
     <p class="help" style="margin-top:14px"><span id="ver"></span> <button class="link" id="upd-check" type="button" style="font-size:13px" hidden>Check for updates</button> <span id="upd-msg" role="status"></span></p>
+    <p class="help">Developed by Ghost 👻</p>
   </footer>
 </main>
 
@@ -345,8 +358,8 @@ footer { margin-top: 26px; }
     var wait = nets.some(function (n) { return n.state === 0; });
     var s = $("status");
     if (any) s.textContent = "";
-    else if (wait) s.textContent = "Reaching the network. The first connection can take a few minutes. The host's Latens window must be open.";
-    else s.textContent = "No host answered. Check that the host's Latens window is open, then restart this app.";
+    else if (wait) s.textContent = "Reaching the network. The first connection can take a few minutes.";
+    else s.textContent = "Not connected, so your balance may be out of date. Quit Latens and start it again. Your coins are safe.";
   }
 
   function renderBalance() {
@@ -424,7 +437,7 @@ footer { margin-top: 26px; }
       text += (text ? " " : "") + "Older versions stop working at that block" + (h ? " (in about " + (mins > 2880 ? Math.round(mins / 1440) + " days" : mins > 120 ? Math.round(mins / 60) + " hours" : Math.ceil(mins) + " minutes") + ")" : "") + ".";
     }
     if (step === "ready") text = "Latens will close and open again by itself, in a new tab. If you use a passphrase, type it in the Latens window.";
-    if (o.full) text += (text ? " " : "") + "Download it from latensnetwork.com, then copy your latens-data folder into the new Latens folder.";
+    if (o.full) text += (text ? " " : "") + "Download it from latensnetwork.com, quit Latens, and copy your latens-data folder into the new Latens folder before you start it. Once the new one shows the same address and balance, delete the old Latens folder: it still has your wallet file in it.";
     if (u.failed && u.message) text = u.message;
     $("upd-text").textContent = text;
     var pct = o.size ? Math.min(100, Math.floor(100 * u.have / o.size)) : 0;
@@ -458,12 +471,17 @@ footer { margin-top: 26px; }
       }
       S.balance = j.balance; S.job = j.job; S.short = j.address; S.address = j.long_address || j.address; S.host = j.host;
       renderNets(j.networks || []); renderBalance(); renderResult(); renderUpdate(j.update, j.version);
+      $("about-ver").textContent = "Latens v" + j.version;
+      $("about-keys").textContent = (j.release_keys || []).join("\n");
       if ($("myaddr").textContent !== S.address) $("myaddr").textContent = S.address;
       if (j.long_address) {
         $("myfp").textContent = j.fingerprint; $("fp-line").hidden = false;
         if ($("myshort").textContent !== j.address) $("myshort").textContent = j.address;
+        $("myaddr2").textContent = S.checkedAddress = j.address_checked || "";
         $("older").hidden = false;
       }
+      $("plain").hidden = !j.plain_backup;
+      $("plain").textContent = j.plain_backup ? "An unprotected copy of your wallet key is on this computer: " + j.plain_backup + ". Anyone who copies it can spend your coins without your passphrase. Quit and start Latens again: it checks that the copy is not needed and offers to delete it." : "";
       $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + S.address;
       if (j.host) $("get-note").textContent = "This computer holds the network's treasury wallet, so you are the one who hands out coins. Use the Send tab with your friend's address. To ask someone else for coins, send them this request:";
       renderAnswer(j.ai || {});
@@ -520,6 +538,7 @@ footer { margin-top: 26px; }
   $("refresh").addEventListener("click", function () { api("POST", "/api/refresh").then(poll); });
   $("copyaddr").addEventListener("click", function () { copy(S.address, this); });
   $("copyshort").addEventListener("click", function () { copy(S.short || "", this); });
+  $("copyaddr2").addEventListener("click", function () { copy(S.checkedAddress || "", this); });
   $("copyreq").addEventListener("click", function () { copy($("request").value, this); });
 
   // fee choices: Minimum (default) and Fast (0.1% of the amount, never below 0.01).
@@ -569,9 +588,11 @@ footer { margin-top: 26px; }
   var AMT = /^(\d+\.?\d{0,9}|\.\d{1,9})$/;
   // Pasting an invoice (latens:ADDRESS?amount=5&id=trade-5) into "Send to" fills in the form.
   $("to").addEventListener("input", function () {
-    var m = /^latens:([0-9a-fA-F]{128}|ltnsq[1-9A-HJ-NP-Za-km-z]+)(?:\?(.*))?$/.exec($("to").value.replace(/\s+/g, ""));
-    if (!m) return;
-    $("to").value = /^ltnsq/.test(m[1]) ? m[1] : m[1].toLowerCase();
+    var t = $("to").value.replace(/\s+/g, ""), m = /^latens:([0-9a-z]+)(?:\?(.*))?$/i.exec(t);
+    var a = m ? m[1] : t, hex = /^(?:ltnsm[0-9a-f]{136}|[0-9a-f]{128})$/i.test(a);
+    $("to-help").hidden = !(hex && a.length === 128);
+    if (!m || !(hex || /^ltnsq[1-9A-HJ-NP-Za-km-z]+$/.test(a))) return;
+    $("to").value = hex ? a.toLowerCase() : a; // a long address is case-sensitive
     (m[2] || "").split("&").forEach(function (kv) {
       var p = kv.split("="), k = p[0], v = p[1] || "";
       if (k === "amount" && AMT.test(v) && !/^[0.]*$/.test(v)) { $("amount").value = v; $("amount").dispatchEvent(new Event("input")); }
@@ -583,19 +604,20 @@ footer { margin-top: 26px; }
   $("sendform").addEventListener("submit", function (e) {
     e.preventDefault();
     var v = clean();
-    if (!/^([0-9a-fA-F]{128}|ltnsq[1-9A-HJ-NP-Za-km-z]{1600,1800})$/.test(v.to)) return bad("That address is not valid. Check that you copied all of it: a long address is about 1,700 characters and starts with ltnsq.");
+    if (!v.to) return bad("Paste the address of the person you want to pay.");
     if (!/^(\d+\.?\d{0,9}|\.\d{1,9})$/.test(v.amount) || /^[0.]*$/.test(v.amount)) return bad("Enter an amount greater than zero, like 5 or 0.25.");
     if (!/^(\d+\.?\d{0,9}|\.\d{1,9})$/.test(v.fee)) return bad("Enter a fee like 0.001.");
     if (v.ref && !refOk(v.ref)) return bad("The reference can have 1 to 16 letters, numbers, dots, dashes or underscores, starting with a letter or number, like trade-5.");
     $("result").hidden = true;
-    // The program checks the whole address (typos, keys) and gives its fingerprint to compare.
-    api("POST", "/api/check-address", "to=" + encodeURIComponent(v.to)).then(function (j) {
+    // The program checks the address (complete, no typo, good keys) and gives its fingerprint to compare.
+    api("POST", "/api/address", "to=" + encodeURIComponent(v.to)).then(function (j) {
       if (j._status !== 200) return bad(j.error || "That address is not valid.");
       S.sendCache = v;
-      var kind = j.long ? "" : " WARNING: this is an older short address. It has no typo check, so one wrong character sends the coins to nobody: check every character, or better, ask for their long address. Payments to it get today's encryption only, not the quantum-safe one.";
-      $("confirm-text").textContent = "Send " + v.amount + " LTNS to " + short(v.to) + " (fingerprint " + j.fingerprint + ")" + (v.ref ? ", reference " + v.ref : "") + ". Fee: " + v.fee + " LTNS. This cannot be undone." + kind;
+      $("confirm-text").textContent = "Send " + v.amount + " LTNS to " + short(v.to) + " (fingerprint " + j.fingerprint + ")" + (v.ref ? ", reference " + v.ref : "") + ". Fee: " + v.fee + " LTNS. This cannot be undone. "
+        + (j.checked ? "The address was checked for typos." : "This address has no typo protection: make sure it was copied, not typed, and compare its start and end with what you were given.")
+        + (j.long ? "" : " It is a short address, so this payment gets today's encryption only, not the quantum-safe one. Better: ask for their long address.");
       $("confirm").hidden = false; $("review").hidden = true;
-    });
+    }).catch(function () { bad("Cannot reach the Latens program. Is its window still open?"); });
   });
   $("confirm-no").addEventListener("click", function () { $("confirm").hidden = true; $("review").hidden = false; });
   $("confirm-yes").addEventListener("click", function () {
@@ -605,7 +627,7 @@ footer { margin-top: 26px; }
     api("POST", "/api/send", body).then(function (j) {
       $("confirm").hidden = true; $("review").hidden = false;
       if (j._status !== 200) return bad(j.error || "Could not start the send.");
-      $("to").value = ""; $("ref").value = ""; $("amount").value = ""; $("fee").value = fmtG(MINFEE); renderChips(); S.sendCache = null;
+      $("to").value = ""; $("to-help").hidden = true; $("ref").value = ""; $("amount").value = ""; $("fee").value = fmtG(MINFEE); renderChips(); S.sendCache = null;
       poll();
     });
   });
@@ -643,36 +665,17 @@ footer { margin-top: 26px; }
   $("rc-verify").addEventListener("click", function () { tool("/api/verify", "proof=" + encodeURIComponent($("rc-check").value.replace(/\s+/g, ""))); });
   $("rc-copy").addEventListener("click", function () { copy(S.proof || "", this); });
 
-  // free claim: one button (code from the claim website + anti-bot puzzle solved by this app)
-  function remote(url, body) {
-    var opt = { cache: "no-store", credentials: "omit" };
-    if (body != null) { opt.method = "POST"; opt.body = body; opt.headers = { "Content-Type": "application/x-www-form-urlencoded" }; }
-    return fetch(url, opt).then(function (r) {
-      return r.json().catch(function () { return {}; }).then(function (j) { j._status = r.status; return j; });
-    });
-  }
+  // free claim: one button. The program asks the claim website through Tor and solves the anti-bot puzzle;
+  // this page never talks to a website.
   $("cl-auto").addEventListener("click", function () {
     var btn = $("cl-auto"); btn.disabled = true;
     function fail(t) { btn.disabled = false; note("cl-msg", false, t); }
-    api("GET", "/api/claimcfg").then(function (c) {
-      if (!c.url) return fail("Automatic claims are not open yet. They open at launch.");
-      if (!S.address) return fail("Your address has not loaded yet. Try again in a moment.");
-      var addr = (S.short || S.address).toLowerCase(); // the claim site takes the short (hex) address
-      note("cl-msg", true, "Asking the Latens website for a claim code…");
-      return remote(c.url + "api/claim/challenge").then(function (ch) {
-        if (ch._status !== 200 || !ch.challenge) return fail(ch.error || "The claim website is not answering. Try again later.");
-        note("cl-msg", true, "Solving a small puzzle to show you're not a bot. This takes about half a minute; keep this window open…");
-        return api("POST", "/api/pow", "challenge=" + encodeURIComponent(ch.challenge) + "&bits=" + encodeURIComponent(ch.bits)).then(function (p) {
-          if (p._status !== 200) return fail(p.error || "Could not solve the puzzle.");
-          var body = "address=" + addr + "&challenge=" + encodeURIComponent(ch.challenge) + "&nonce=" + encodeURIComponent(p.nonce);
-          return remote(c.url + "api/claim/voucher", body).then(function (v) {
-            if (v._status !== 200 || !v.voucher) return fail(v.error || "No claim code this time. Try again later.");
-            $("cl-code").value = v.voucher; btn.disabled = false;
-            $("cl-go").click();
-          });
-        });
-      });
-    }).catch(function () { fail("Could not reach the claim website. Check your internet connection and try again."); });
+    note("cl-msg", true, "Asking the Latens website for a claim code through Tor, then solving a small puzzle to show you're not a bot. This takes about a minute; keep this window open…");
+    api("POST", "/api/claim/code").then(function (v) {
+      if (v._status !== 200 || !v.voucher) return fail(v.error || "No claim code this time. Try again later.");
+      $("cl-code").value = v.voucher; btn.disabled = false;
+      $("cl-go").click();
+    }).catch(function () { fail("Cannot reach the Latens program. Is its window still open?"); });
   });
   $("cl-go").addEventListener("click", function () {
     var code = $("cl-code").value.replace(/\s+/g, "");
@@ -693,7 +696,10 @@ footer { margin-top: 26px; }
   $("vk-copy").addEventListener("click", function () { copy($("vk-out").textContent, this); });
 
   $("quit").addEventListener("click", function () {
-    if (!window.confirm("Stop Latens on this computer?")) return;
+    var sending = S.job && S.job.running && S.job.kind === "send", waiting = S.balance && S.balance.pending > 0;
+    if (!window.confirm(sending || waiting
+      ? "A payment is still on its way. If you stop now, it may only arrive after you open Latens again. It is saved, so don't send it a second time.\n\nStop anyway?"
+      : "Stop Latens on this computer?")) return;
     S.stopped = true;
     api("POST", "/api/quit").then(function () {}, function () {});
     $("app").innerHTML = "";

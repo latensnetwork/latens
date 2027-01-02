@@ -4,6 +4,7 @@ target/
 *.key
 *.wallet
 *.plain-backup
+*.enc-tmp-*
 *.pem
 host-secrets/
 latens-data/

@@ -2,6 +2,7 @@
 name = "latens"
 version = "0.10.0-dev"
 edition = "2021"
+rust-version = "1.89"   # std::fs::File::try_lock (src/swap.rs)
 authors = ["Latens Network LLC"]
 license = "MIT OR Apache-2.0"
 description = "Shielded blockchain node (transparent Halo2 proofs, no trusted setup). Mainnet Beta: NOT audited yet."
@@ -19,7 +20,8 @@ fuzzing = []
 blake3 = "1"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# at least 1.0.157: older ones have RUSTSEC-2026-0649, -0650 and -0659
+serde_json = "1.0.157"
 ed25519-dalek = "2"
 getrandom = "0.2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
@@ -43,6 +45,11 @@ tokio-socks = "0.5"
 bincode = "1"
 # quickstart (v0.9.5): I2P b32 addresses of the host's I2P destination.
 sha2 = "0.10"
+
+# free claim (src/claim.rs): HTTPS to the claim website, inside a Tor connection. Certificates are checked against
+# Mozilla's root list. Used for nothing else.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"
 
 # zk stack: Halo2 (IPA commitments over the Pasta curves). TRANSPARENT: there is no trusted
 # setup, no ceremony and no toxic waste. The public parameters are a deterministic function

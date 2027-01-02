@@ -7,7 +7,9 @@
 > Downloads, faucet and bug bounty: https://latensnetwork.com/testnet
 > Security problems: email support@latensnetwork.com privately first, please don't open a public issue.
 
-# Latens v0.9.9 (Mainnet Beta, unaudited)
+# Latens v0.9.12 (Mainnet Beta, unaudited)
+
+Developed by Ghost 👻
 
 A shielded-payment blockchain node: Zcash-style 2-in/2-out private transactions,
 a 4-tier network transport stack (I2P -> Yggdrasil -> Tor -> Bluetooth, plus an optional
@@ -21,31 +23,70 @@ proofs by knowing setup randomness, because there is none. The Groth16/BN254 bac
 
 **Whitepaper:** [docs/latens-whitepaper.pdf](docs/latens-whitepaper.pdf) (also at https://latensnetwork.com/latens-whitepaper.pdf)
 
-> **This is NOT production-ready.** It has never been audited. See "What still blocks a real launch" below.
+> **This is NOT production-ready.** It has never been audited. See [What remains before leaving beta](#what-remains-before-leaving-beta) below.
+
+## Official sources
+
+- Website: https://latensnetwork.com (including `buy.latensnetwork.com`)
+- Code and downloads: https://github.com/latensnetwork
+- Telegram: https://t.me/Latenscom
+- Discord: https://discord.gg/2N8gCSEm7n
+- Email: support@latensnetwork.com
+
+We do not check any other copy. Wherever you got a download, always verify its hash and signature
+first: [docs/VERIFY.md](docs/VERIFY.md). We never ask for your recovery phrase.
+
+LTNS exists only on the Latens network. We have no token on Robinhood Chain or any other chain.
+
+Found a security problem? See [SECURITY.md](SECURITY.md). What comes next: [ROADMAP.md](ROADMAP.md).
 
 ## Easiest way to try it (no Tor/I2P knowledge needed)
 
-Release packages for Windows, macOS and Linux (`Latens-v0.9.6-<os>.zip`) bundle all three
-overlay networks: the official Tor Expert Bundle 16.0.1, the i2pd 3.0.0 I2P router, and
-yggstack 1.0.6 (userspace Yggdrasil, no admin rights or TUN device). Unzip, double-click
-**Start Latens**, and `latens quickstart` starts all three (or reuses a running Tor/Tor
-Browser, or the host's own routers on the same computer), creates a wallet, probes the host
-node over each network in parallel, and shows a menu (balance / send / address / network
-status). Each wallet action uses the networks that have reached a host node. If a direct Tor
-connection doesn't finish, it retries through Snowflake bridges automatically. The host runs
-**Host Network**, which starts the validator plus a v3 onion service, an I2P server tunnel and
-a Yggdrasil `-remote-tcp` port, and writes the three addresses into `network/peers.txt` (the
-keys live in `host-secrets/`, so the addresses never change). The routers stop with Latens
-(Windows Job object, Linux PDEATHSIG, Ctrl-C/SIGTERM/SIGHUP handler). Details:
-`packaging/README-FIRST.txt` (build them with `packaging/make_packages.sh`; the static
-Linux i2pd comes from `packaging/build_i2pd_linux_static.sh`).
+Release packages are named `Latens-v0.9.12-<os>.zip`. The macOS and Linux ones bundle all three
+overlay networks: the official Tor Expert Bundle 16.0.4, the i2pd 3.0.0 I2P router, and
+yggstack 1.0.6 (userspace Yggdrasil, no admin rights or TUN device; used for hosting, not by the
+wallet). **The Windows package is Tor only** since v0.9.6, because Windows antivirus programs flag
+the I2P program. Unzip, start **Start Latens**, and `latens quickstart` starts the bundled networks
+the wallet uses (or a system Tor / Tor Browser that is already running), creates a wallet, probes the host node over each network in parallel, and opens the
+wallet in your browser (balance / send / receive / network status). Each wallet action uses the
+networks that have reached a host node. If a direct Tor connection doesn't finish, it retries
+through Snowflake bridges automatically.
+
+On macOS or Linux, a host runs **Host Network**, which starts the validator plus a v3 onion
+service, an I2P server tunnel and a Yggdrasil `-remote-tcp` port, and writes the three addresses
+into `network/peers.txt` (the keys live in `host-secrets/`, so the addresses never change). The
+routers stop with Latens (Windows Job object, Linux PDEATHSIG, Ctrl-C/SIGTERM/SIGHUP handler).
+Details: `packaging/README-FIRST.txt` (macOS, Linux) and `packaging/README-FIRST-windows.txt`.
+The Windows and Linux packages are built by `.github/workflows/build-wallets.yml`.
 
 ## Your wallet is yours alone (keys and passphrase)
 - Your wallet is created on YOUR computer. Nobody else ever sees your key or passphrase, including the Latens team.
-- Protect the key file with a passphrase: `latens quickstart` offers it on first run, or run `latens wallet-encrypt --key FILE` any time.
-- There is NO recovery. If you lose the key file or the passphrase, the coins are gone. Write the passphrase on paper and keep it offline, with a second copy somewhere other than this computer.
-- The tool keeps your plain, unprotected original as `FILE.plain-backup`. After you have tested the passphrase, delete that file yourself.
+- Protect the key file with a passphrase: `latens quickstart` offers it on first run, or run `latens wallet-encrypt --key FILE` any time. A new wallet made with a passphrase is written protected from the start.
+- Only you can recover it. Wallets created in the wallet app since v0.9.8 have a 24-word recovery phrase that rebuilds them on any computer: write it on paper and keep it offline. Older wallets have no phrase and need a backup of `latens-data/my.wallet` (and its passphrase, if you set one). Without the phrase or a backup the coins are gone, and nobody can restore them.
+- No unprotected copy is kept: the protected file is written, read back and opened, and only then replaces the plain one. Versions up to v0.9.11 did leave one, `FILE.plain-backup`, next to the wallet. If it is still there, the wallet says so at the start and offers to delete it (or run `latens wallet-encrypt --key FILE --remove-plain-backup`). It first proves that your passphrase opens the protected file and that both hold the same key, and you have to type DELETE.
+- Deleting or overwriting a file does not guarantee that it is gone: SSDs, backups and other copies of the folder can still hold the unprotected key. If someone else could have got one, make a new wallet and send your coins to it.
 - A passphrase does not protect you from malware on your computer while the wallet is unlocked.
+
+## Updating (from v0.9.11 on)
+
+The wallet app tells you when a new version is out and updates with one click. It asks the nodes it already
+syncs with (over I2P/Tor, no website), accepts only a program signed with a Latens release key
+(`docs/release-signing/`) for this network and newer than the running one, and changes nothing until you press
+Update. Only the program file and, since v0.9.12, the bundled Tor files are replaced, together or not at all;
+`latens-data/` is not touched and the old program is kept as `latens.old`. A node can at most hide an update from you. To stop the automatic check, create an empty file
+`latens-data/no-update-check`. How it works: `src/update.rs`. Versions before v0.9.11 must be replaced by hand
+once:
+1. Quit Latens and unzip the new version. Do not start it yet.
+2. Copy your `latens-data` folder into the new folder. (If there already is one with a wallet in it, stop: do not
+   replace or merge them, or you can lose that wallet.)
+3. Start the new version. Check that it shows your address and balance. If it offers to delete an unprotected copy
+   of your key, do that.
+4. Only then delete the old Latens folder. Do not keep both: the old one still has your wallet file in it, and
+   possibly an unprotected copy of your key.
+
+Why copy and then delete, not move: between two disks a move is a copy and a delete in one go, and if it stops
+halfway, or replaces a folder that is already there, the wallet file can be lost. This way the original stays
+until you have seen the new one work.
 
 ## Build, run, test
 
@@ -60,8 +101,8 @@ What was tested, how, and what has *not* been done yet: [TESTING.md](TESTING.md)
 
 How to check the downloads (signed checksums, what is inside each zip, building it yourself): [docs/VERIFY.md](docs/VERIFY.md).
 
-v0.9.6 (the Latens release) builds with `cargo build --release`, and `cargo test --release`
-passes all tests with the circuit fingerprint `3c965283...dd33` (Nov 25, 2026: note tree depth 32; was `ffbeabd2...2f3c`).
+v0.9.12 builds with `cargo build --release`, and `cargo test --release` runs 191 tests (one sends real
+LAN multicast, so it fails where that is blocked). The circuit fingerprint is `3c965283...dd33` (Nov 25, 2026: note tree depth 32; was `ffbeabd2...2f3c`).
 See CHANGES-RENAME.md. A live devnet run exercised every tier. Every node and wallet derives the Halo2 parameters and keys at startup (a few seconds) and
 prints a circuit fingerprint; all honest nodes print the same one. On Linux the Bluetooth build compiles libdbus from source
 (the `vendored` feature), so no system packages are needed.
@@ -144,6 +185,27 @@ recommendations. Details in [docs/TRANSPORTS.md](docs/TRANSPORTS.md#would-more-t
   one adds attack surface, makes the node's traffic mix more distinctive, and splits peers
   across more networks, while adding little anonymity on top of I2P + Tor. Clearnet is used
   only for the narrow job of downloading public block data (hybrid mode, below).
+
+## Addresses
+
+An address is 128 hex characters: the owner tag and the encryption key. It has no check in it, so a typo is
+almost always another valid address, and coins sent there are lost. Since v0.9.12 the same address also has a form
+with typo protection: `ltnsm`, the 128 characters, and 8 check characters (the first 4 bytes of
+SHA-256 of `latens mainnet address v1:` and the 128 characters). Every place that takes an address takes both.
+
+- The wallet still shows, copies and puts in invoices the 128-character form, because wallets before v0.9.12 and
+  the buy website read only that. The protected form is on the Receive tab, or `latens address --key FILE --checked`.
+- It is only a way of writing: keys, files and the chain are the same as before.
+- v0.10 testnet long addresses start with `ltnsq` and are refused by name; the testnet does not read `ltnsm`. The
+  128-character form is the same on both networks, so it can't tell them apart.
+
+## The free claim and your privacy (`src/claim.rs`)
+
+The one-click claim has to give the Latens website this wallet's address. Since v0.9.12 the program does that
+through Tor only, on a route of its own, with the website's name looked up by Tor and its certificate checked. If
+Tor isn't running the claim stops; it never uses the normal internet instead. The website still learns the address,
+the time and that the request came through Tor, and a claim is public on the chain: it names the address it paid.
+Up to v0.9.11 the claim went over the normal internet, so the website could see the IP address behind the wallet.
 
 ## Invoices, viewing keys and receipts (`src/receipt.rs`, `src/wallet.rs`)
 
@@ -294,9 +356,10 @@ Everything locked at height 0 is 74,050,000 LTNS: 73,500,000 vault + 500,000 fou
   other than the exact scheduled amount, to anyone other than the genesis treasury
   address, is rejected (`BlockError::BadMints`), even when the block is validly signed.
   Releases can't be sped up or redirected without changing the consensus code. Once
-  released, though, the treasury key holder controls those coins. I chose a treasury
-  over validator rewards to keep things simple. Making the treasury a multisig or a
-  governed key is a launch decision.
+  released, though, whoever controls the treasury key controls those coins. I chose a treasury
+  over validator rewards to keep things simple. The treasury key is held as a 3-of-5 key
+  split: any 3 of the 5 shares are needed to use it. The split is how the key is stored,
+  not a multisig rule in the chain.
 * **Released and reward coins are real, spendable notes.** Each block carries public
   `mints` (value + owner). Every node recomputes their note commitments
   (`zk::Note::mint`, `zk::mint_rho`) and appends them to the note tree. Wallets find
@@ -312,10 +375,9 @@ Everything locked at height 0 is 74,050,000 LTNS: 73,500,000 vault + 500,000 fou
   two parts always add up to the fee exactly (e.g. 20 LTNS -> 8.6 burned, 11.4 to the
   proposer). `BURN_BPS` is hashed into the genesis id, so chains with a different burn rate
   can never accept each other's blocks. **Changing it is a consensus change: it needs a new
-  genesis.** Decide it before launch (it is 4_300 for Mainnet Beta).
+  genesis.** For Mainnet Beta it is 4_300.
 * Burns lower the supply permanently. They don't refill the vault, so the 75M cap can
   only ever be approached from below.
-* Assumption: "500,00" meant 500,000 per quarter, and Rj confirmed it.
 
 ## Tier 4: Bluetooth offline relay (`--features bluetooth`, `src/ble.rs`, `src/relay.rs`)
 
@@ -344,7 +406,7 @@ Everything locked at height 0 is 74,050,000 LTNS: 73,500,000 vault + 500,000 fou
   coins somewhere else. Nullifiers prevent a double spend once one spend is mined, not
   before. An offline recipient must treat a Bluetooth payment as *pending*. An offline
   tx also has to reach the network within about 8,640 blocks of the wallet's last sync
-  (`MAX_ANCHORS`, about 1 day at 10 s slots), or it's rejected.
+  (`MAX_ANCHORS`, about 3 days at the 30 s slots mainnet uses), or it's rejected.
 * **Privacy tradeoff.** Bluetooth reveals physical proximity. Advertising the service
   tells everyone in radio range that an Latens device is there, the BLE address can
   identify the device, and whoever pushes a brand-new tx is probably the person who
@@ -379,41 +441,43 @@ Everything locked at height 0 is 74,050,000 LTNS: 73,500,000 vault + 500,000 fou
   of it is chained into block 0. Nodes with different genesis files can't accept each
   other's blocks.
 
-## What still blocks a real launch
+## What remains before leaving beta
 
-1. **Benchmark under load.** The Halo2 build compiles and passes its tests, and v0.8.3
-   tuned limits to the measured 3.2 KB proof. Re-measure verify time on target hardware and
-   retune `zk::K`, `MAX_TXS_PER_BLOCK`, and the `RELAY_*` limits if needed.
-2. **Independent security and cryptography audits** of the Halo2 circuit (Poseidon
-   usage, range checks, membership/dummy gate, nullifier and rho binding), memo encryption,
-   consensus, and networking.
-3. **Real consensus.** v0.9.2 adds longest-chain fork choice, 64-block finality depth,
-   checkpoints, and equivocation detection. That resists forks by a minority of validators,
-   but it's not BFT finality: a colluding majority can still build a longer chain within the
-   64-block window. Double-signing is punished on-chain since v0.9.4 (jailing / removal),
-   but there are no finality votes yet, so the withholding attack from the tie-break
-   remains (bounded to one block per withheld slot). There's no validator-set change
-   mechanism beyond penalties, and no sybil resistance for peers.
-4. **A real genesis and validator set**, with keys generated on separate machines (ideally
-   HSMs), and a treasury custody plan.
-5. **Long testnet time** under load and adversarial testing, plus fuzzing of the wire
-   formats.
-6. **Performance and operations:** block validation still holds the chain lock, there's
-   no persistent node database (it re-syncs from peers on restart), and the wallet
-   re-verifies the whole chain on each run.
+Mainnet Beta has been live since December 2, 2026. These limits are still open. The order of work
+is in [ROADMAP.md](ROADMAP.md).
+
+1. **No outside audit.** The Halo2 circuit (Poseidon usage, range checks, membership/dummy gate,
+   nullifier and rho binding), memo encryption, consensus and networking all need independent
+   security and cryptography audits.
+2. **One operator runs all three validators.** That operator could censor transactions or, in
+   theory, rewrite recent unfinalized blocks. There is no staking and no open registration, and
+   the validator set cannot change except through penalties.
+3. **Not BFT finality.** Longest-chain fork choice, finality depth, checkpoints and on-chain
+   penalties for double-signing resist forks by a minority of validators. A colluding majority can
+   still build a longer chain within the 64-block window. There are no finality votes yet, so the
+   withholding attack from the tie-break remains (bounded to one block per withheld slot). Peers
+   have no sybil resistance.
+4. **Benchmark under load.** v0.8.3 tuned limits to the measured 3.2 KB proof. Re-measure verify
+   time on target hardware and retune `zk::K`, `MAX_TXS_PER_BLOCK`, and the `RELAY_*` limits if needed.
+5. **More testing.** The network needs more time under load, adversarial testing, and longer fuzz
+   runs (the longest so far is 10 minutes per target, see [TESTING.md](TESTING.md)).
+6. **Performance and operations.** Block validation still holds the chain lock. Since v0.9.7 a node
+   with a data folder saves the chain in an append-only block log (`src/blocklog.rs`), but it
+   re-checks every saved block on restart, and the wallet re-verifies the whole chain on each run.
 7. **The Bluetooth path** needs testing on real hardware, plus link encryption and
    pairing policy. The LAN relay needs testing across real machines and Wi-Fi APs.
-8. **The I2P and Yggdrasil tiers** ran live in v0.9.4 and v0.9.5 (i2pd and yggstack on the
-   public networks, next to real Tor), but only with all nodes on one machine. Multi-host, multi-day runs
-   are still needed. The bundled macOS i2pd is Intel-only (Apple Silicon needs Rosetta 2),
-   and the Windows i2pd shows a tray icon.
-9. **Release packages are unsigned.** Windows SmartScreen and macOS Gatekeeper warn on first
-   run. Sign/notarize them before a public release. The Windows and macOS packages were built
-   and smoke-tested (Windows under Wine), but not yet run on real Windows/Mac machines.
-   Bundled third-party binaries (Tor, i2pd, yggstack) must be updated with each of their
-   security releases.
-10. **Legal:** a token launch, and especially a privacy coin, raises securities and
-   money-transmission questions. Run it by a lawyer before launch.
+8. **A small network.** It has three validators and one public sync node. The bundled macOS i2pd is
+   Intel-only (Apple Silicon needs Rosetta 2).
+9. **No Apple or Microsoft code signing.** Windows SmartScreen and macOS Gatekeeper warn on first
+   run. Each release's list of hashes is signed with the Latens release key
+   ([docs/VERIFY.md](docs/VERIFY.md)). Bundled third-party binaries (Tor, i2pd, yggstack) must be
+   updated with each of their security releases.
+10. **Hands-on testing is limited.** The macOS and Windows downloads have been run by hand on real
+    computers. On Windows, v0.9.11 was tested with an existing wallet only: creating a new wallet,
+    sending, and the Update button have not been tested there yet. We have no confirmed hands-on
+    test of the Linux desktop download.
+11. **Legal.** A privacy coin raises securities and money-transmission questions that need a
+    lawyer's review.
 
 ## License
 
@@ -423,4 +487,6 @@ Latens is Mainnet Beta software and has **not been independently audited**. It i
 
 ## Ownership
 
-Latens is owned and developed by Latens Network LLC, a Texas limited liability company. See `COPYRIGHT`.
+Latens is owned by Latens Network LLC. See `COPYRIGHT`.
+
+Developed by Ghost 👻

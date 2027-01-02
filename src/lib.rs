@@ -10,6 +10,7 @@
 pub mod ai;
 pub mod blocklog;
 pub mod chain;
+pub mod claim;
 pub mod clearnet;
 pub mod genesis;
 pub mod keystore;
@@ -21,6 +22,7 @@ pub mod phrase;
 pub mod quickstart;
 pub mod receipt;
 pub mod relay;
+pub mod swap;
 pub mod transport;
 pub mod ui;
 pub mod update;

@@ -47,18 +47,31 @@ fn me() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("latens"))
 }
 
+/// Asks one question. If the keyboard is gone (input closed or at its end), there will never be an
+/// answer: stop, instead of asking forever or taking silence for a yes.
+pub fn ask(q: &str) -> String {
+    prompt(q)
+}
+
 fn prompt(q: &str) -> String {
     print!("{q}");
     let _ = io::stdout().flush();
-    let mut s = String::new();
-    let _ = io::stdin().lock().read_line(&mut s);
-    s.trim().to_string()
+    match crate::keystore::read_answer(&mut io::stdin().lock()) {
+        Some(s) => s,
+        None => {
+            eprintln!("\n{}", crate::keystore::INPUT_ENDED);
+            mn::kill_all();
+            std::process::exit(1)
+        }
+    }
 }
 
 fn fail(msg: &str) -> ! {
     eprintln!("\n{msg}");
     mn::kill_all();
-    prompt("\nPress Enter to close.");
+    print!("\nPress Enter to close.");
+    let _ = io::stdout().flush();
+    let _ = io::stdin().lock().read_line(&mut String::new());
     std::process::exit(1)
 }
 
@@ -81,26 +94,24 @@ fn output_with_pass(mut c: Command, pass: Option<&str>) -> Option<std::process::
     }
 }
 
-/// Asks for the passphrase when the wallet file is protected. A plain wallet file in the user's own data
-/// folder is offered protection (the host's treasury wallet is left alone: other host tools read it).
-fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
+/// Asks for the passphrase when the wallet file is protected, and offers to delete an unprotected copy that an
+/// older version left. A plain wallet file in the user's own data folder is offered protection (the host's
+/// treasury wallet is left alone: other host tools read it), but not twice (`just_made`: it was a minute ago).
+fn unlock_or_protect(key: &Path, host_machine: bool, just_made: bool) -> Option<String> {
     let text = std::fs::read_to_string(key).unwrap_or_default();
     if crate::keystore::is_encrypted(&text) {
-        let mut backup = key.as_os_str().to_owned();
-        backup.push(".plain-backup");
-        let backup = std::path::PathBuf::from(backup);
-        if backup.exists() {
-            println!(
-                "\nWARNING: an UNPROTECTED copy of your wallet key is still here:\n  {}\nAnyone who copies it can spend your coins without your passphrase. Once you have checked that your\npassphrase opens the wallet (and your 24 words are written down), delete that file.\n",
-                backup.display()
-            );
+        if just_made {
+            println!("\nTo make sure you have it right, type your new passphrase once more. Latens asks for it at every start.");
         }
         return match crate::keystore::prompt_existing(&text, &key.display().to_string()) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                crate::keystore::offer_leftover_removal(key, &p, prompt);
+                Some(p)
+            }
             Err(e) => fail(&e),
         };
     }
-    if host_machine {
+    if host_machine || just_made {
         return None;
     }
     println!("\nYour wallet key file is NOT protected: anyone who copies it can spend your coins.\nOnly you hold your key and any passphrase. Nobody, including the Latens team, can recover them. If you lose them, the coins are gone.");
@@ -109,11 +120,12 @@ fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
     }
     match crate::keystore::prompt_new_passphrase() {
         Ok(p) => match crate::keystore::protect_file(key, &p) {
-            Ok(backup) => {
+            Ok(()) => {
                 println!(
-                    "\nDone. Your wallet file now needs your passphrase.\nThe plain, unprotected original was kept as:\n  {}\nWrite your passphrase down offline, check that it opens, then delete that backup file yourself.\n",
-                    backup.display()
+                    "\nDone. Your wallet file now needs your passphrase, and no unprotected copy was kept.\n{}\nWrite your passphrase down offline. Older backups of this wallet file have no passphrase: keep them safe too.\n",
+                    crate::keystore::ERASE_NOTE
                 );
+                crate::keystore::offer_leftover_removal(key, &p, prompt);
                 Some(p)
             }
             Err(e) => {
@@ -121,6 +133,7 @@ fn unlock_or_protect(key: &Path, host_machine: bool) -> Option<String> {
                 None
             }
         },
+        Err(e) if e == crate::keystore::INPUT_ENDED => fail(&e),
         Err(e) => {
             println!("{e} Continuing without a passphrase.");
             None
@@ -164,7 +177,8 @@ fn forced_bundled() -> bool {
     std::env::var_os("LATENS_BUNDLED_NETS").is_some()
 }
 
-/// Uses a running Tor if there is one, else starts the bundled one.
+/// Uses the system's Tor or Tor Browser's if one runs, else starts our own. Another Latens's Tor is only used when
+/// ours does not start (the same folder opened twice: its files are in use).
 fn tor_for(data: &Path, role: &str, onion: Option<(SocketAddr, PathBuf)>, bridges: Bridges) -> Result<(SocketAddr, Option<String>), String> {
     if onion.is_none() && std::env::var_os("LATENS_BUNDLED_TOR").is_none() {
         if let Some(a) = managed_tor::running_tor() {
@@ -184,7 +198,17 @@ fn tor_for(data: &Path, role: &str, onion: Option<(SocketAddr, PathBuf)>, bridge
         bridge_lines: bridge_lines(),
         timeout: Duration::from_secs(300),
     };
-    managed_tor::start_with_fallback(&bin, o).map(|t| t.detach()).map_err(|e| format!("could not connect to Tor: {e}"))
+    let shared = if o.onion_target.is_none() { mn::running(managed_tor::MANAGED_SOCKS_PORT) } else { None };
+    match managed_tor::start_with_fallback(&bin, o) {
+        Ok(t) => Ok(t.detach()),
+        Err(e) => match shared {
+            Some(a) => {
+                println!("[tor] using the Tor of the other Latens running at {a}");
+                Ok((a, None))
+            }
+            None => Err(format!("could not connect to Tor: {e}")),
+        },
+    }
 }
 
 /// For networks whose firewall blocks the I2P reseed servers: a reseed bundle
@@ -194,14 +218,11 @@ fn reseed_file() -> Option<PathBuf> {
     [base.join("latens-data").join("i2p-reseed.su3"), base.join("network").join("i2p-reseed.su3")].into_iter().find(|p| p.is_file())
 }
 
-/// I2P: reuse another Latens's router (wallet on the host's computer), else start ours.
+/// I2P: our own router, so it lives as long as we do. Another Latens's router stops when that one quits (Dec 31,
+/// 2026: a wallet that had borrowed one stopped syncing and still said "connected"), so it is only used when ours
+/// does not start (the same folder opened twice).
 fn i2p_for(data: &Path, role: &str, server: Option<(SocketAddr, PathBuf)>) -> Result<mn::Started, String> {
-    if server.is_none() && !forced_bundled() {
-        if let Some(a) = mn::running(mn::MANAGED_I2P_PORT) {
-            println!("[i2p] using the I2P router already running at {a}");
-            return Ok(mn::Started { socks: a, address: None });
-        }
-    }
+    let shared = if server.is_none() { mn::running_here(&data.join(format!("i2p-{role}"))) } else { None };
     let bin = mn::bundled_i2pd().ok_or("not included in this package")?;
     let o = I2pOptions {
         data_dir: data.join(format!("i2p-{role}")),
@@ -209,7 +230,14 @@ fn i2p_for(data: &Path, role: &str, server: Option<(SocketAddr, PathBuf)>) -> Re
         keys_file: server.map(|s| s.1),
         reseed_file: reseed_file(),
     };
-    mn::start_i2p(&bin, &o).map_err(|e| e.to_string())
+    match (mn::start_i2p(&bin, &o), shared) {
+        (Ok(s), _) => Ok(s),
+        (Err(_), Some(a)) => {
+            println!("[i2p] using the I2P router of the other Latens running at {a}");
+            Ok(mn::Started { socks: a, address: None })
+        }
+        (Err(e), None) => Err(e.to_string()),
+    }
 }
 
 fn ygg_for(data: &Path, role: &str, netdir: &Path, server: Option<(SocketAddr, PathBuf)>) -> Result<mn::Started, String> {
@@ -236,7 +264,7 @@ struct Net {
     socks: Option<SocketAddr>,
     /// Why it isn't available (when `socks` is None).
     why: String,
-    /// 0 = still connecting, 1 = reached a host node, 2 = gave up / not used.
+    /// 0 = still connecting, 1 = reached a host node, 2 = gave up / not used, STOPPED = its program is gone.
     state: Arc<AtomicU8>,
 }
 
@@ -250,6 +278,34 @@ impl Net {
             }
         }
     }
+}
+
+/// Net state: the Tor or I2P program behind it has stopped.
+const STOPPED: u8 = 3;
+
+/// Every `every`: is the network's program still there? If not (three times in a row), the network counts as
+/// stopped instead of "connected" for ever. If it comes back (Tor Browser opened again), it is tried again.
+fn watch(net: &Net, peers: Vec<String>, every: Duration) {
+    let Some(socks) = net.socks else { return };
+    let net = net.clone();
+    std::thread::spawn(move || {
+        let mut missed = 0;
+        loop {
+            std::thread::sleep(every);
+            if managed_tor::socks_listening(socks) {
+                missed = 0;
+                if net.state.load(Ordering::SeqCst) == STOPPED {
+                    net.state.store(0, Ordering::SeqCst);
+                    probe_in_background(&net, peers.clone());
+                }
+            } else {
+                missed += 1;
+                if missed >= 3 {
+                    net.state.store(STOPPED, Ordering::SeqCst);
+                }
+            }
+        }
+    });
 }
 
 fn label(t: Tier) -> &'static str {
@@ -330,6 +386,10 @@ fn host(args: &[String]) {
     let netdir = base.join("network");
     let data = base.join("latens-data");
     std::fs::create_dir_all(&data).ok();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().map(strip_verbatim).unwrap_or(exe);
+        crate::update::finish_interrupted(&exe, &crate::update::dir_in(&data));
+    }
     if !secrets.join("validator-0.key").exists() {
         println!("This folder has no network to host yet.");
         if prompt("Create a new network now? [y/N] ").to_lowercase().starts_with('y') {
@@ -438,6 +498,7 @@ fn status_text(n: &Net, has_peers: bool) -> String {
         (None, _) => format!("not available ({})", n.why),
         (Some(_), 1) => "connected".into(),
         (Some(_), 0) => "still connecting...".into(),
+        (Some(_), STOPPED) => "stopped. Quit Latens and start it again; your coins are safe".into(),
         (Some(_), _) if !has_peers => "running (the host has no address on this network)".into(),
         (Some(_), _) => "running, but no host node answered".into(),
     }
@@ -504,7 +565,7 @@ fn start_instead(exe: &Path) -> ! {
 fn updates_for(nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> Option<crate::ui::Updates> {
     use crate::update as up;
     let id = crate::genesis::GenesisFile::load(genesis).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).ok()?;
-    let part = up::part_path(&up::dir_in(data));
+    let dir = up::dir_in(data);
     let (nets, genesis, data, peers) = (nets.to_vec(), genesis.to_path_buf(), data.to_path_buf(), peers.to_vec());
     let auto = !data.join("no-update-check").exists();
     let (n2, g2, d2, p2) = (nets.clone(), genesis.clone(), data.clone(), peers.clone());
@@ -514,27 +575,44 @@ fn updates_for(nets: &[Net], genesis: &Path, data: &Path, peers: &[String]) -> O
             if !out.contains("[update] offered ") {
                 return Ok(None);
             }
-            let m = up::saved_offer(&up::dir_in(&data), &id, env!("CARGO_PKG_VERSION"), &up::release_key());
-            Ok(m.map(|m| {
-                let file = m.file_for(up::platform());
-                crate::ui::Offer {
-                    size: file.map_or(0, |f| f.0),
-                    full: m.full || file.is_none(),
-                    version: m.version,
-                    notes: m.notes,
-                    min_height: m.min_height,
-                }
+            let m = up::saved_offer(&up::dir_in(&data), &id, env!("CARGO_PKG_VERSION"), &up::release_keys());
+            Ok(m.map(|m| crate::ui::Offer {
+                size: m.download_size(up::platform(), &base_dir()),
+                full: m.needs_full(up::platform()),
+                version: m.version,
+                notes: m.notes,
+                min_height: m.min_height,
             }))
         }),
         download: Box::new(move || update_command("download", &n2, &g2, &d2, &p2).map(|_| ())),
-        have: Box::new(move || std::fs::metadata(&part).map_or(0, |m| m.len())),
+        have: Box::new(move || up::have_bytes(&dir)),
         restart: Box::new(|| {
             println!("\nRestarting Latens to finish the update...\n");
             mn::kill_all();
+            managed_tor::stop_ours(); // the update may replace it, and the new Latens must not reuse the old one
             start_instead(&me())
         }),
         auto,
     })
+}
+
+/// The release keys for the app's About text.
+fn release_key_lines(data: &Path, genesis: &Path) -> Vec<String> {
+    use crate::update as up;
+    let keys = up::release_keys();
+    let id = crate::genesis::GenesisFile::load(genesis).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).unwrap_or_default();
+    let revoked = keys.trust(&up::dir_in(data), &id).main_revoked;
+    let mut v = vec![format!("{}{}", up::fingerprint(&keys.main), if revoked { " (REVOKED: no longer trusted)" } else { "" })];
+    v.extend(keys.backup.map(|b| format!("{} (backup)", up::fingerprint(&b))));
+    v
+}
+
+/// Tor's SOCKS port, or why there is none.
+fn tor_socks(nets: &[Net]) -> Result<SocketAddr, String> {
+    match nets.iter().find(|n| n.tier == Tier::Tor) {
+        Some(n) => n.socks.ok_or_else(|| n.why.clone()),
+        None => Err("this package has no Tor".into()),
+    }
 }
 
 /// The wallet app (ui.rs): opens in the browser, runs until the user quits.
@@ -558,6 +636,7 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     let pass_w = pass.clone();
+    let tor = tor_socks(nets);
     let cfg = crate::ui::Config {
         token: hex::encode(tb),
         address: addr.short,
@@ -575,6 +654,11 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
                 Err(e) => (false, format!("error: could not start the wallet: {e}")),
             }
         }),
+        claim_code: Box::new(move |address: &str| {
+            use crate::claim;
+            claim::get_code(tor.clone(), &claim::claim_url(), address, &claim::public_roots())
+        }),
+        plain_backup: crate::keystore::plain_leftover(key).filter(|_| pass.is_some()).map(|p| p.display().to_string()),
         networks: Box::new(move || {
             nets_s
                 .iter()
@@ -592,6 +676,7 @@ fn app(nets: &[Net], key: &Path, genesis: &Path, data: &Path, peers: &[String], 
         open_browser: !args.iter().any(|a| a == "--no-browser") && std::env::var_os("LATENS_NO_BROWSER").is_none(),
         chain_id: chain_id_of(genesis),
         updates,
+        release_keys: release_key_lines(data, genesis),
     };
     if let Err(e) = crate::ui::run(cfg) {
         eprintln!("could not start the wallet app ({e}); use `latens quickstart --text` for the text menu");
@@ -640,13 +725,17 @@ fn join(args: &[String]) {
     if let (Ok(exe), Ok(spec)) = (std::env::current_exe(), crate::genesis::GenesisFile::load(&genesis).and_then(|g| g.to_spec())) {
         let id = hex::encode(spec.id());
         let dir = crate::update::dir_in(&data);
-        if let Some(new) = crate::update::apply_staged(&exe, &dir, &id, env!("CARGO_PKG_VERSION"), &crate::update::release_key()) {
+        // the real file, not a link to it: its folder is where the bundled Tor is
+        let exe = exe.canonicalize().map(strip_verbatim).unwrap_or(exe);
+        let tor_works = || managed_tor::bundled_tor().is_some_and(|t| managed_tor::starts(&t));
+        if let Some(new) = crate::update::apply_staged(&exe, &dir, &id, env!("CARGO_PKG_VERSION"), &crate::update::release_keys(), &tor_works) {
             start_instead(&new);
         }
     }
     // Wallet key: the host's treasury on the host machine, otherwise our own.
     let host_key = base.join("host-secrets").join("treasury.wallet");
     let host_key_exists = host_key.exists();
+    let mut just_made = false;
     let key = if host_key_exists {
         println!("(host machine: using the network treasury wallet)");
         host_key
@@ -667,10 +756,11 @@ fn join(args: &[String]) {
             if !matches!(ok, Ok(s) if s.success()) || !k.exists() {
                 fail("No wallet was created. Start Latens again to try once more.");
             }
+            just_made = true;
         }
         k
     };
-    let pass = unlock_or_protect(&key, host_key_exists);
+    let pass = unlock_or_protect(&key, host_key_exists, just_made);
     let mut addr_cmd = Command::new(me());
     addr_cmd.args(["address", "--all", "--key"]).arg(&key);
     let addr_out = output_with_pass(addr_cmd, pass.as_deref())
@@ -698,6 +788,7 @@ fn join(args: &[String]) {
     }
     for n in &nets {
         probe_in_background(n, peers_of(&peers, n.tier));
+        watch(n, peers_of(&peers, n.tier), Duration::from_secs(30));
     }
     // Default: the wallet app in the browser (it shows the connection live, so there is no
     // need to wait here). `--text` keeps the old text menu below.
@@ -713,7 +804,7 @@ fn join(args: &[String]) {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(6 * 60) {
         let st: Vec<u8> = nets.iter().map(|n| n.state.load(Ordering::SeqCst)).collect();
-        if st.contains(&1) || st.iter().all(|s| *s == 2) {
+        if st.contains(&1) || st.iter().all(|s| *s >= 2) {
             break;
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -787,8 +878,42 @@ fn join(args: &[String]) {
 }
 
 #[cfg(test)]
-mod tests {
+mod claim_tests {
     use super::*;
+
+    /// A network whose program is gone must not stay "connected" (the wallet would silently stop syncing).
+    #[test]
+    fn a_stopped_router_is_noticed() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let net = Net::new(Tier::I2p, Ok(at));
+        net.state.store(1, Ordering::SeqCst);
+        watch(&net, vec!["x:1".into()], Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(net.state.load(Ordering::SeqCst), 1, "still there");
+        drop(l);
+        let t = Instant::now();
+        while net.state.load(Ordering::SeqCst) != STOPPED && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(status_text(&net, true).starts_with("stopped"));
+        // back again: no longer "stopped"
+        let _l = std::net::TcpListener::bind(at).unwrap();
+        let t = Instant::now();
+        while net.state.load(Ordering::SeqCst) == STOPPED && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(net.state.load(Ordering::SeqCst), STOPPED);
+    }
+
+    #[test]
+    fn the_claim_only_ever_gets_tors_port() {
+        let at = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+        let i2p = Net::new(Tier::I2p, Ok(at(4447)));
+        assert_eq!(tor_socks(&[i2p.clone(), Net::new(Tier::Tor, Ok(at(9055)))]), Ok(at(9055)));
+        assert!(tor_socks(&[i2p.clone(), Net::new(Tier::Tor, Err("blocked".into()))]).unwrap_err().contains("blocked"));
+        assert!(tor_socks(&[i2p]).is_err(), "never another network's port");
+    }
 
     #[test]
     fn testnet_wallet_keeps_its_own_data_folder() {

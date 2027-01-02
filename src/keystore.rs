@@ -10,8 +10,9 @@
 //!   authenticated too, so changing any byte of the file makes opening it fail.
 //! * A wrong passphrase and a damaged file look the same on purpose: no partial key is ever shown.
 //! * Old plain files (hex only) still open. `latens wallet-encrypt` (or the quickstart prompt) turns one
-//!   into a protected file, checks that the new file opens, and keeps the plain original as
-//!   `<name>.plain-backup` for the user to delete once they have tested the passphrase.
+//!   into a protected file: the new file is written, read back and opened, and only then takes the plain
+//!   one's place. No plain copy is kept. (Up to v0.9.11 one was, as `<name>.plain-backup`. If it is still
+//!   there, the app says so and offers to delete it, after proving that the protected file holds the same key.)
 //!
 //! This protects a copied file, a stolen disk and a cloud backup. It does NOT protect against malware
 //! running while the wallet is unlocked, a keylogger, or a weak passphrase. There is no recovery for a
@@ -63,7 +64,8 @@ fn derive(pass: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<Zeroizi
 }
 
 /// Seals `secret` under `pass` with the default Argon2id cost. Returns the one-line file text.
-pub fn encrypt(secret: &[u8], pass: &str) -> Result<String, String> {
+#[cfg(test)]
+fn encrypt(secret: &[u8], pass: &str) -> Result<String, String> {
     encrypt_with(secret, pass, M_KIB, T_COST, P_COST)
 }
 
@@ -147,6 +149,26 @@ pub fn init_from_stdin_if_requested(args: &[String]) {
     }
 }
 
+/// What to say when a question can't be answered because the input is closed.
+pub const INPUT_ENDED: &str = "The input ended before this was answered, so it was cancelled. Nothing more was done.";
+
+/// One typed line without the spaces around it; None = the input has ended (or can't be read).
+pub fn read_answer(input: &mut impl BufRead) -> Option<String> {
+    let mut s = String::new();
+    match input.read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim().to_string()),
+    }
+}
+
+/// Hidden typing. Err(INPUT_ENDED) when the input is closed.
+pub fn ask_hidden(q: &str, what: &str) -> Result<String, String> {
+    rpassword::prompt_password(q).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => INPUT_ENDED.to_string(),
+        _ => format!("could not read the {what}: {e}"),
+    })
+}
+
 /// The passphrase for a protected file: already known, else asked for on the terminal.
 pub fn passphrase_for(path: &Path, text: &str) -> io::Result<String> {
     if let Some(p) = known_passphrase() {
@@ -166,7 +188,7 @@ pub fn passphrase_for(path: &Path, text: &str) -> io::Result<String> {
 /// Asks (hidden typing, up to 3 tries) until the passphrase opens the file text.
 pub fn prompt_existing(text: &str, label: &str) -> Result<String, String> {
     for attempt in 1..=3 {
-        let p = rpassword::prompt_password(format!("Passphrase for {label}: ")).map_err(|e| format!("could not read the passphrase: {e}"))?;
+        let p = ask_hidden(&format!("Passphrase for {label}: "), "passphrase")?;
         match decrypt(text, &p) {
             Ok(_) => return Ok(p),
             Err(e) => {
@@ -195,12 +217,12 @@ pub fn prompt_new_passphrase() -> Result<String, String> {
          There is NO way to recover it. If you lose it, the coins are gone. Write it down and keep it offline."
     );
     for _ in 0..3 {
-        let a = rpassword::prompt_password("New passphrase: ").map_err(|e| format!("could not read the passphrase: {e}"))?;
+        let a = ask_hidden("New passphrase: ", "passphrase")?;
         if let Err(e) = check_new_passphrase(&a) {
             eprintln!("{e}");
             continue;
         }
-        let b = rpassword::prompt_password("Type it again: ").map_err(|e| format!("could not read the passphrase: {e}"))?;
+        let b = ask_hidden("Type it again: ", "passphrase")?;
         if a == b {
             return Ok(a);
         }
@@ -234,40 +256,146 @@ fn write_new_private(path: &Path, text: &str) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Protects a plain key file with `pass`. Steps, so a failure never loses the key:
-/// 1. read the plain file; 2. seal it; 3. open the sealed text again and compare; 4. write it to a new
-/// temporary file; 5. move the plain file to `<name>.plain-backup`; 6. move the new file into place.
-/// Returns the path of the plain backup (the caller tells the user to delete it after testing).
-pub fn protect_file(path: &Path, pass: &str) -> Result<PathBuf, String> {
-    protect_file_with(path, pass, M_KIB, T_COST, P_COST)
+/// Said wherever a plain key file goes away: we can't promise that its bytes are gone.
+pub const ERASE_NOTE: &str = "Deleting or overwriting a file does not guarantee that it is gone: SSDs, backups (Time Machine, OneDrive,\n\
+    iCloud) and other copies of the folder can still hold the unprotected key. If someone else could have got\n\
+    one, make a new wallet and send your coins to it.";
+
+/// Seals `secret` into a new file next to `path`, forces it to disk, reads it back and opens it. Returns the new
+/// file; `path` itself is not touched. On an error nothing is left behind.
+fn sealed_beside(path: &Path, secret: &[u8], pass: &str, cost: (u32, u32, u32)) -> Result<PathBuf, String> {
+    let sealed = encrypt_with(secret, pass, cost.0, cost.1, cost.2)?;
+    let mut r = [0u8; 4];
+    getrandom::getrandom(&mut r).map_err(|e| format!("no randomness: {e}"))?;
+    // a new name each time, so a file left by a power cut is never in the way (it is protected too)
+    let tmp = with_suffix(path, &format!(".enc-tmp-{}", hex::encode(r)));
+    let check = || -> Result<(), String> {
+        write_new_private(&tmp, &sealed).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+        let back = std::fs::read_to_string(&tmp).map_err(|e| format!("could not read {} back: {e}", tmp.display()))?;
+        if *Zeroizing::new(decrypt(&back, pass)?) != *secret {
+            return Err("the self-check failed".into());
+        }
+        Ok(())
+    };
+    check().inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
+    Ok(tmp)
 }
 
-fn protect_file_with(path: &Path, pass: &str, m_kib: u32, t: u32, p: u32) -> Result<PathBuf, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+/// Makes a finished rename survive a power cut (the folder's own record; Windows does this by itself).
+fn sync_folder_of(path: &Path) {
+    #[cfg(unix)]
+    if let Some(d) = path.parent() {
+        let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
+        let _ = std::fs::File::open(d).and_then(|f| f.sync_all());
+    }
+    let _ = path;
+}
+
+/// Writes a NEW wallet file that is protected from the start: the plain key never reaches the disk.
+pub fn write_protected(path: &Path, secret: &[u8], pass: &str) -> Result<(), String> {
+    write_protected_with(path, secret, pass, (M_KIB, T_COST, P_COST))
+}
+
+fn write_protected_with(path: &Path, secret: &[u8], pass: &str, cost: (u32, u32, u32)) -> Result<(), String> {
+    let tmp = sealed_beside(path, secret, pass, cost)?;
+    let r = if path.exists() {
+        Err(format!("{} already exists; nothing was changed", path.display()))
+    } else {
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    r.inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
+    sync_folder_of(path);
+    Ok(())
+}
+
+/// Protects a plain key file with `pass`, so that a failure at any point leaves a file that opens:
+/// 1. read the plain file; 2. write the sealed key to a new file, force it to disk, read it back, open it and
+/// compare; 3. put it in the plain file's place in one step (rename). No plain copy is kept.
+pub fn protect_file(path: &Path, pass: &str) -> Result<(), String> {
+    protect_file_with(path, pass, (M_KIB, T_COST, P_COST))
+}
+
+fn protect_file_with(path: &Path, pass: &str, cost: (u32, u32, u32)) -> Result<(), String> {
+    // a link: replace the real file, not the link (which would leave the plain key behind it)
+    let path = &std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?);
     if is_encrypted(&text) {
         return Err("this wallet file already has a passphrase".into());
     }
-    let secret = Zeroizing::new(hex::decode(text.trim()).map_err(|_| "this does not look like a Latens key file".to_string())?);
-    let sealed = encrypt_with(&secret, pass, m_kib, t, p)?;
-    if decrypt(&sealed, pass)? != *secret {
-        return Err("the self-check failed; nothing was changed".into());
-    }
-    let tmp = with_suffix(path, ".enc-tmp");
-    let backup = with_suffix(path, ".plain-backup");
-    if backup.exists() || tmp.exists() {
-        return Err(format!("{} or {} already exists; move it away first", backup.display(), tmp.display()));
-    }
-    write_new_private(&tmp, &sealed).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(path, &backup) {
+    let secret = plain_key(&text)?;
+    let tmp = sealed_beside(path, &secret, pass, cost)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not move the original aside: {e}"));
+        format!("could not put the protected file in place (the wallet file is unchanged): {e}")
+    })?;
+    sync_folder_of(path);
+    Ok(())
+}
+
+/// The key bytes in a plain wallet file's text.
+fn plain_key(text: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    match hex::decode(text.trim()) {
+        Ok(k) if !k.is_empty() => Ok(Zeroizing::new(k)),
+        _ => Err("this does not look like a Latens key file".into()),
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::rename(&backup, path); // put the original back
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not put the protected file in place (the original was restored): {e}"));
+}
+
+// ---------------------------------------------------------------------------------------
+// the unprotected copy that versions up to v0.9.11 left behind
+// ---------------------------------------------------------------------------------------
+
+pub fn plain_backup_path(key: &Path) -> PathBuf {
+    with_suffix(key, ".plain-backup")
+}
+
+/// The unprotected copy next to a wallet file, if there is one (also a broken link of that name).
+pub fn plain_leftover(key: &Path) -> Option<PathBuf> {
+    let p = plain_backup_path(key);
+    std::fs::symlink_metadata(&p).is_ok().then_some(p)
+}
+
+/// Ok = the unprotected copy can go: the protected file, read from disk now, opens with `pass` to the same key.
+pub fn leftover_is_spare(key: &Path, pass: &str) -> Result<(), String> {
+    let left = plain_backup_path(key);
+    let meta = std::fs::symlink_metadata(&left).map_err(|e| format!("{}: {e}", left.display()))?;
+    if !meta.is_file() {
+        return Err("it is not a normal file".into());
     }
-    Ok(backup)
+    let text = std::fs::read_to_string(key).map_err(|e| format!("{}: {e}", key.display()))?;
+    let sealed = Zeroizing::new(decrypt(&text, pass)?);
+    let plain = Zeroizing::new(std::fs::read_to_string(&left).map_err(|e| format!("it can't be read ({e})"))?);
+    if *plain_key(&plain).map_err(|_| "it does not hold a Latens key".to_string())? != *sealed {
+        return Err("it holds a DIFFERENT key than your wallet file, maybe the only copy of another wallet".into());
+    }
+    Ok(())
+}
+
+/// Warns about an unprotected copy and deletes it only if it is proven to be spare AND the user types DELETE.
+/// `ask` puts a question and returns the answer. True = there is no unprotected copy (any more).
+pub fn offer_leftover_removal(key: &Path, pass: &str, mut ask: impl FnMut(&str) -> String) -> bool {
+    let Some(left) = plain_leftover(key) else { return true };
+    println!(
+        "\nWARNING: an UNPROTECTED copy of your wallet key, left by an older version of Latens, is still here:\n  {}\nAnyone who copies that file, or this folder, can spend your coins without your passphrase.",
+        left.display()
+    );
+    if let Err(why) = leftover_is_spare(key, pass) {
+        println!("Latens will not delete it for you: {why}.\nLook at it yourself before you decide what to do with it.\n");
+        return false;
+    }
+    println!(
+        "Checked just now: your passphrase opens your protected wallet file, and it holds the same key.\nWithout this copy, you need your passphrase (or your 24 words, if this wallet has them) to get to your coins."
+    );
+    if ask("Type DELETE to delete the unprotected copy, or press Enter to keep it: ") != "DELETE" {
+        println!("Kept. Latens will ask again next time.\n");
+        return false;
+    }
+    // look again: the question may have been open for a long time
+    if let Err(e) = leftover_is_spare(key, pass).and_then(|_| std::fs::remove_file(&left).map_err(|e| e.to_string())) {
+        println!("It was not deleted: {e}.\n");
+        return false;
+    }
+    println!("Deleted. {ERASE_NOTE}\n");
+    true
 }
 
 #[cfg(test)]
@@ -286,6 +414,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn closed_input_is_not_an_answer() {
+        let mut i = &b" y \n\nlast"[..];
+        assert_eq!([read_answer(&mut i), read_answer(&mut i), read_answer(&mut i), read_answer(&mut i)], [Some("y".into()), Some("".into()), Some("last".into()), None]);
     }
 
     #[test]
@@ -358,42 +492,132 @@ mod tests {
         assert_eq!(decrypt(&s, "default cost passphrase").unwrap(), vec![4u8; 64]);
     }
 
+    const GOOD: &str = "a good long passphrase";
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    /// No file in the folder holds the plain key.
+    fn no_plain_key_in(d: &Path, secret: &[u8]) -> bool {
+        names(d).iter().all(|n| !std::fs::read_to_string(d.join(n)).unwrap().contains(&hex::encode(secret)))
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
-    fn protect_file_keeps_a_backup_and_the_new_file_opens() {
+    fn protecting_a_file_leaves_only_the_protected_one() {
         let d = tmpdir("protect");
         let p = d.join("my.wallet");
         let secret = vec![0xabu8; 64];
         std::fs::write(&p, format!("{}\n", hex::encode(&secret))).unwrap();
-        let backup = protect_file_with(&p, "a good long passphrase", FAST.0, FAST.1, FAST.2).unwrap();
-        assert!(backup.exists() && backup.to_string_lossy().ends_with(".plain-backup"));
-        assert_eq!(std::fs::read_to_string(&backup).unwrap().trim(), hex::encode(&secret), "backup is the original");
+        protect_file_with(&p, GOOD, FAST).unwrap();
+        assert_eq!(names(&d), ["my.wallet"], "no plain copy, no temporary file");
+        assert!(no_plain_key_in(&d, &secret));
         let now = std::fs::read_to_string(&p).unwrap();
-        assert!(is_encrypted(&now));
-        assert_eq!(decrypt(&now, "a good long passphrase").unwrap(), secret);
+        assert_eq!(decrypt(&now, GOOD).unwrap(), secret);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(mode(&p), 0o600);
         // a second run must refuse and change nothing
-        assert!(protect_file_with(&p, "a good long passphrase", FAST.0, FAST.1, FAST.2).is_err());
+        assert!(protect_file_with(&p, GOOD, FAST).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), now);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn protect_file_refuses_junk_and_never_overwrites_a_backup() {
+    fn a_failed_protect_leaves_the_wallet_as_it_was() {
         let d = tmpdir("junk");
         let p = d.join("x.wallet");
-        std::fs::write(&p, "not hex at all\n").unwrap();
-        assert!(protect_file_with(&p, "a good long passphrase", FAST.0, FAST.1, FAST.2).is_err());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "not hex at all\n", "unchanged");
-        std::fs::write(&p, format!("{}\n", hex::encode([1u8; 64]))).unwrap();
-        std::fs::write(with_suffix(&p, ".plain-backup"), "precious").unwrap();
-        assert!(protect_file_with(&p, "a good long passphrase", FAST.0, FAST.1, FAST.2).is_err());
-        assert_eq!(std::fs::read_to_string(with_suffix(&p, ".plain-backup")).unwrap(), "precious");
-        assert!(!is_encrypted(&std::fs::read_to_string(&p).unwrap()), "original untouched");
-        assert!(protect_file_with(&d.join("missing"), "a good long passphrase", FAST.0, FAST.1, FAST.2).is_err());
+        for junk in ["not hex at all\n", "", "\n"] {
+            std::fs::write(&p, junk).unwrap();
+            assert!(protect_file_with(&p, GOOD, FAST).is_err());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), junk, "unchanged");
+        }
+        let plain = format!("{}\n", hex::encode([1u8; 64]));
+        std::fs::write(&p, &plain).unwrap();
+        assert!(protect_file_with(&p, "", FAST).is_err(), "empty passphrase");
+        assert_eq!((std::fs::read_to_string(&p).unwrap(), names(&d)), (plain, vec!["x.wallet".to_string()]));
+        assert!(protect_file_with(&d.join("missing"), GOOD, FAST).is_err());
+        // someone else's plain-backup is not touched, and is not in the way
+        std::fs::write(plain_backup_path(&p), "precious").unwrap();
+        std::fs::write(d.join("x.wallet.enc-tmp"), "left by an older version").unwrap();
+        protect_file_with(&p, GOOD, FAST).unwrap();
+        assert_eq!(std::fs::read_to_string(plain_backup_path(&p)).unwrap(), "precious");
+        assert_eq!(decrypt(&std::fs::read_to_string(&p).unwrap(), GOOD).unwrap(), [1u8; 64]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protecting_through_a_link_replaces_the_real_file() {
+        let d = tmpdir("link");
+        std::fs::write(d.join("real"), hex::encode([2u8; 64])).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("my.wallet")).unwrap();
+        protect_file_with(&d.join("my.wallet"), GOOD, FAST).unwrap();
+        assert!(is_encrypted(&std::fs::read_to_string(d.join("real")).unwrap()) && no_plain_key_in(&d, &[2u8; 64]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_wallet_is_protected_from_the_start_and_never_overwrites() {
+        let d = tmpdir("new");
+        let p = d.join("my.wallet");
+        write_protected_with(&p, &[5u8; 64], GOOD, FAST).unwrap();
+        assert_eq!(names(&d), ["my.wallet"]);
+        assert!(no_plain_key_in(&d, &[5u8; 64]));
+        assert_eq!(decrypt(&std::fs::read_to_string(&p).unwrap(), GOOD).unwrap(), [5u8; 64]);
+        #[cfg(unix)]
+        assert_eq!(mode(&p), 0o600);
+        assert!(write_protected_with(&p, &[6u8; 64], GOOD, FAST).unwrap_err().contains("already exists"));
+        assert_eq!(decrypt(&std::fs::read_to_string(&p).unwrap(), GOOD).unwrap(), [5u8; 64]);
+        assert_eq!(names(&d), ["my.wallet"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_leftover_plain_copy_goes_only_when_proven_spare_and_confirmed() {
+        let d = tmpdir("leftover");
+        let p = d.join("my.wallet");
+        let left = plain_backup_path(&p);
+        std::fs::write(&p, seal(&[7u8; 64], GOOD)).unwrap();
+        let never = |_: &str| -> String { panic!("must not ask") };
+        assert!(offer_leftover_removal(&p, GOOD, never), "nothing there: nothing to do");
+        // same key, but the user doesn't type exactly DELETE
+        std::fs::write(&left, format!("{}\n", hex::encode([7u8; 64]))).unwrap();
+        for no in ["", "y", "yes", "delete"] {
+            assert!(!offer_leftover_removal(&p, GOOD, |_| no.into()));
+            assert!(left.exists());
+        }
+        // the wrong passphrase, another wallet's key, or junk: kept, without even asking
+        assert!(!offer_leftover_removal(&p, "wrong passphrase", never));
+        for other in [hex::encode([8u8; 64]), "junk".into(), String::new()] {
+            std::fs::write(&left, &other).unwrap();
+            assert!(!offer_leftover_removal(&p, GOOD, never));
+            assert_eq!(std::fs::read_to_string(&left).unwrap(), other);
+        }
+        // the wallet file breaks while the question is open: kept
+        std::fs::write(&left, hex::encode([7u8; 64])).unwrap();
+        let whole = std::fs::read_to_string(&p).unwrap();
+        assert!(!offer_leftover_removal(&p, GOOD, |_| {
+            std::fs::write(&p, &whole[..whole.len() - 2]).unwrap();
+            "DELETE".into()
+        }));
+        assert!(left.exists());
+        // a wallet file without a passphrase: its copy is not spare
+        std::fs::write(&p, hex::encode([7u8; 64])).unwrap();
+        assert!(!offer_leftover_removal(&p, GOOD, never) && left.exists());
+        // proven and confirmed
+        std::fs::write(&p, &whole).unwrap();
+        assert!(offer_leftover_removal(&p, GOOD, |_| "DELETE".into()));
+        assert_eq!(names(&d), ["my.wallet"]);
+        assert_eq!(decrypt(&std::fs::read_to_string(&p).unwrap(), GOOD).unwrap(), [7u8; 64]);
+        assert!(ERASE_NOTE.contains("does not guarantee"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

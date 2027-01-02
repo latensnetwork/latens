@@ -399,11 +399,13 @@ pub fn stem_decision(hops: u8, has_stem_peer: bool, roll: f64) -> StemAction {
 pub type Transport = MultiTransport;
 
 impl MultiTransport {
+    /// One message on a connection of its own. Ok = the peer has read it (`deliver`). Up to v0.9.11 this wrote
+    /// and hung up at once, and a Tor or I2P stream closed that early can lose what was still on its way: a
+    /// payment was called "sent" that no node ever got. Nodes and wallets, txs and cover traffic all do the
+    /// same, so the extra question does not tell them apart.
     pub async fn send_once(&self, peer: &str, msg: &Msg) -> io::Result<()> {
         let mut s = self.connect(peer).await?;
-        timeout(IO_TIMEOUT, write_msg(&mut s, msg))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
+        deliver(&mut s, Some(msg)).await
     }
 
     pub async fn request(&self, peer: &str, msg: &Msg) -> io::Result<Msg> {

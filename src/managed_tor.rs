@@ -2,7 +2,7 @@
 //!
 //! The release packages ship the official Tor Expert Bundle next to the `latens` binary
 //! (`tor/` or `tor-<arch>/`). `quickstart` uses an already-running Tor if there is one
-//! (9050 = system tor, 9150 = Tor Browser, 9055 = another Latens), otherwise it starts
+//! (9050 = system tor, 9150 = Tor Browser), otherwise it starts
 //! the bundled one with a generated torrc:
 //!   * SocksPort on loopback only, its own DataDirectory,
 //!   * `__OwningControllerProcess <our pid>`: tor exits by itself when Latens exits
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 /// Latens's own SOCKS port for a bundled tor, so a second Latens process can reuse it.
 pub const MANAGED_SOCKS_PORT: u16 = 9055;
-pub const KNOWN_SOCKS_PORTS: [u16; 3] = [9050, 9150, MANAGED_SOCKS_PORT];
+/// A Tor that is not ours: the system's, or Tor Browser's.
+pub const KNOWN_SOCKS_PORTS: [u16; 2] = [9050, 9150];
 
 /// Snowflake bridge lines (from the Tor Expert Bundle 16.0.1 pt_config.json). Used only if
 /// the bundle's own pt_config.json can't be read.
@@ -44,12 +45,71 @@ pub struct ManagedTor {
 
 impl ManagedTor {
     /// Keep tor running for the rest of the process (it still exits with us, see
-    /// `__OwningControllerProcess`).
+    /// `__OwningControllerProcess`). `stop_ours` can end it earlier.
     pub fn detach(mut self) -> (SocketAddr, Option<String>) {
         if let Some(c) = self.child.take() {
-            std::mem::forget(c);
+            if let Ok(mut g) = OURS.lock() {
+                *g = Some(c);
+            }
         }
         (self.socks, self.onion.clone())
+    }
+}
+
+/// The bundled tor this process started, if any.
+static OURS: std::sync::Mutex<Option<Child>> = std::sync::Mutex::new(None);
+
+/// Stops the bundled tor we started and waits until it is gone. Used when an update restarts Latens in
+/// the same process (tor would not notice) and may replace tor itself. A Tor from elsewhere is not touched.
+pub fn stop_ours() {
+    let Some(mut c) = OURS.lock().ok().and_then(|mut g| g.take()) else { return };
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM) }; // lets it save its state
+        for _ in 0..50 {
+            if !matches!(c.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+/// Does this tor program start here at all? (`tor --version`, at most 30 seconds.)
+pub fn starts(tor_bin: &Path) -> bool {
+    let dir = tor_bin.parent().unwrap_or(Path::new("."));
+    let mut cmd = Command::new(tor_bin);
+    cmd.arg("--version").current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    own_libraries(&mut cmd, dir);
+    let Ok(mut c) = cmd.spawn() else { return false };
+    for _ in 0..300 {
+        match c.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+    false
+}
+
+/// Linux: the Expert Bundle ships its own libssl/libevent next to the binary. Windows: no console window.
+fn own_libraries(cmd: &mut Command, tor_dir: &Path) {
+    if cfg!(target_os = "linux") {
+        let mut lp = tor_dir.as_os_str().to_owned();
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
+            lp.push(":");
+            lp.push(old);
+        }
+        cmd.env("LD_LIBRARY_PATH", lp);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 }
 
@@ -74,7 +134,8 @@ pub fn socks_listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// A Tor SOCKS port that's already up (system tor, Tor Browser, or another Latens).
+/// A Tor SOCKS port that's already up (system tor or Tor Browser). Not another Latens's: that one stops
+/// when its owner quits, and the borrower would be left without a connection.
 pub fn running_tor() -> Option<SocketAddr> {
     KNOWN_SOCKS_PORTS
         .iter()
@@ -106,8 +167,9 @@ pub fn bundled_tor() -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// `preferred` if it is free, else (or for 0) any free port.
 pub fn free_port(preferred: u16) -> u16 {
-    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+    if preferred != 0 && TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
         return preferred;
     }
     TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(preferred)
@@ -197,20 +259,7 @@ pub fn start(tor_bin: &Path, o: &Options) -> io::Result<ManagedTor> {
     cmd.arg("-f").arg(&rc).arg("--ignore-missing-torrc");
     cmd.current_dir(if pt_dir.is_dir() { &pt_dir } else { tor_dir });
     cmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
-    if cfg!(target_os = "linux") {
-        // The Expert Bundle ships its own libssl/libevent next to the binary.
-        let mut lp = tor_dir.as_os_str().to_owned();
-        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
-            lp.push(":");
-            lp.push(old);
-        }
-        cmd.env("LD_LIBRARY_PATH", lp);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    own_libraries(&mut cmd, tor_dir);
     let mut child = cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("starting {}: {e}", tor_bin.display())))?;
     let out = child.stdout.take().expect("piped");
     let (tx, rx) = mpsc::channel::<String>();

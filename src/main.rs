@@ -1,9 +1,10 @@
-//! Latens: an EXPERIMENTAL shielded-payment chain. Not audited. Not production-ready.
-//! See README.md for what still blocks a real launch.
+//! Latens: a private-payments chain (node and wallet). Mainnet Beta, live since December 2, 2026.
+//! NOT independently audited yet: see README.md and ROADMAP.md for what is still open.
 
 mod ai;
 mod blocklog;
 mod chain;
+mod claim;
 mod clearnet;
 mod genesis;
 mod keystore;
@@ -15,6 +16,7 @@ mod phrase;
 mod quickstart;
 mod receipt;
 mod relay;
+mod swap;
 mod transport;
 mod ui;
 mod update;
@@ -83,10 +85,18 @@ fn usage() -> ! {
                                        before the file is written)
   latens wallet-restore --out FILE [--phrase-stdin]
                                        rebuild a wallet file from its 24 words (hidden typing)
-  latens wallet-encrypt --key FILE    protect a wallet key file with a passphrase (asks twice; keeps a plain backup
-                                       until you delete it; commands then ask for the passphrase, or read one line
-                                       from standard input with --passphrase-stdin)
-  latens address --key WALLET_FILE [--long | --all]   short address; --long = quantum-safe one (v0.10)
+  latens wallet-encrypt --key FILE [--remove-plain-backup]
+                                       protect a wallet key file with a passphrase (asks twice; the protected file
+                                       takes the plain one's place, no plain copy is kept; commands then ask for the
+                                       passphrase, or read one line from standard input with --passphrase-stdin).
+                                       --remove-plain-backup: for a file that is already protected, delete the
+                                       FILE.plain-backup an older version left (checks first, then asks)
+  latens address --key WALLET_FILE [--long | --checked | --all]
+                                       Your address. --long = the quantum-safe one (ltnsq..., v0.10), best to share.
+                                       Without it: the short one (128 hex characters, no typo check), for older
+                                       wallets, free claims and the buy website; --checked = the short one with typo
+                                       protection (ltnsm..., v0.9.12 and newer). Everywhere below, ADDRESS can be
+                                       any of them
   latens invoice (--key WALLET_FILE | --to ADDRESS) [--amount 5] [--id trade-5|auto]
                                        Prints a payment request: latens:ADDRESS?amount=5&id=trade-5
                                        (the id rides inside the encrypted memo; 1-16 letters/digits . _ -)
@@ -120,6 +130,8 @@ fn usage() -> ! {
                                        Validates a genesis file offline and prints the genesis
                                        id, the supply and the Halo2 circuit fingerprint.
                                        Publish all three with the release.
+  latens version                      This program's version and the release keys built into it (compare
+                                       them with latensnetwork.com). Same as `latens update-keys`.
   latens ask <question>               Ask the optional local AI helper (Ollama on THIS computer,
                                        127.0.0.1 only; see ai.rs). It can never move coins.
 
@@ -350,6 +362,8 @@ fn main() {
             } else if args.iter().any(|x| x == "--long") {
                 println!("{}", a.to_text());
                 eprintln!("fingerprint {}", a.fingerprint());
+            } else if args.iter().any(|x| x == "--checked") {
+                println!("{}", a.to_checked());
             } else {
                 println!("{}", a.to_hex());
                 eprintln!(
@@ -361,6 +375,7 @@ fn main() {
         Some("node") => run_node(&args[1..]),
         Some("wallet") => run_wallet(&args[1..]),
         Some("update") => run_update(&args[1..]),
+        Some("version" | "--version" | "update-keys") => println!("latens {}\n{}", env!("CARGO_PKG_VERSION"), update::describe_keys()),
         Some("supply") => run_supply(&args[1..]),
         Some("invoice") => invoice_cli(&args[1..]),
         Some("view-key") => {
@@ -412,7 +427,7 @@ fn voucher_cli(args: &[String]) {
     if sk.verifying_key() != spec.voucher_key {
         die("--key is not the voucher key in this genesis file");
     }
-    let owner = Address::parse(&need(args, "--owner")).unwrap_or_else(|| die("bad --owner address"));
+    let owner = Address::parse(&need(args, "--owner")).unwrap_or_else(|e| die(format!("bad --owner address: {e}"))).0;
     let owner_bytes = zk::fr_to_bytes(&owner.owner);
     let mut id = [0u8; 32];
     getrandom::getrandom(&mut id).expect("os randomness");
@@ -444,19 +459,32 @@ fn new_validator_file(path: &Path) -> SigningKey {
 }
 
 /// `latens wallet-encrypt --key FILE`: protect a plain wallet key file with a passphrase (asked twice).
-/// The plain original is kept as FILE.plain-backup until you delete it yourself.
 fn wallet_encrypt(args: &[String]) {
     let key = PathBuf::from(need(args, "--key"));
     let text = std::fs::read_to_string(&key).unwrap_or_else(|e| die(format!("{}: {e}", key.display())));
+    if args.iter().any(|a| a == "--remove-plain-backup") {
+        if !keystore::is_encrypted(&text) {
+            die("this wallet file has no passphrase yet: run wallet-encrypt without --remove-plain-backup first");
+        }
+        let pass = keystore::passphrase_for(&key, &text).unwrap_or_else(|e| die(e));
+        if keystore::plain_leftover(&key).is_none() {
+            println!("No {} here. Nothing to do.", keystore::plain_backup_path(&key).display());
+            return;
+        }
+        if !keystore::offer_leftover_removal(&key, &pass, quickstart::ask) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if keystore::is_encrypted(&text) {
         die("this wallet file already has a passphrase");
     }
     let pass = keystore::prompt_new_passphrase().unwrap_or_else(|e| die(e));
     match keystore::protect_file(&key, &pass) {
-        Ok(backup) => println!(
-            "\nDone. {} now needs your passphrase to open.\nThe plain, unprotected original was kept as {}.\nTest your passphrase (for example `latens address --key {}`), write it down offline, then delete that backup file yourself.",
+        Ok(()) => println!(
+            "\nDone. {} now needs your passphrase to open, and no unprotected copy was kept.\n{}\nTest your passphrase now (for example `latens address --key {}`), and write it down offline.",
             key.display(),
-            backup.display(),
+            keystore::ERASE_NOTE,
             key.display()
         ),
         Err(e) => die(e),
@@ -732,29 +760,51 @@ fn run_update(args: &[String]) {
     let genesis_file = PathBuf::from(need(args, "--genesis"));
     let dir = PathBuf::from(need(args, "--dir"));
     let id = GenesisFile::load(&genesis_file).and_then(|g| g.to_spec()).map(|s| hex::encode(s.id())).unwrap_or_else(|e| die(e));
-    let (key, own) = (update::release_key(), env!("CARGO_PKG_VERSION"));
+    let (keys, own) = (update::release_keys(), env!("CARGO_PKG_VERSION"));
     let transport = net::Transport::new(wallet_transport_args(args));
     let peers = accepted_peers(&transport, flags(args, "--peer"));
     let rt = runtime();
     match args.first().map(String::as_str) {
-        Some("check") => match rt.block_on(update::check(&transport, &peers, &dir, &id, own, &key)) {
+        Some("check") => match rt.block_on(update::check(&transport, &peers, &dir, &id, own, &keys)) {
             Ok(Some(m)) => println!("[update] offered {}", m.version),
             Ok(None) => println!("[update] none"),
             Err(e) => die(e),
         },
         Some("download") => {
-            let m = update::saved_offer(&dir, &id, own, &key).unwrap_or_else(|| die("there is no update to download"));
-            if m.full {
-                die("this update needs the full download from latensnetwork.com");
-            }
-            rt.block_on(update::download(&transport, &peers, &dir, &m, &genesis_file)).unwrap_or_else(|e| die(e));
+            let m = update::saved_offer(&dir, &id, own, &keys).unwrap_or_else(|| die("there is no update to download"));
+            rt.block_on(update::download(&transport, &peers, &dir, &managed_tor::exe_dir(), &m, &genesis_file)).unwrap_or_else(|e| die(e));
             println!("[update] ready {}", m.version);
         }
         _ => usage(),
     }
 }
 
+/// The actions of `latens wallet`, and its options that take no value.
+const WALLET_ACTIONS: [&str; 7] = ["balance", "send", "claim", "received", "receipt", "verify-receipt", "move-all"];
+const WALLET_SWITCHES: [&str; 4] = ["--clearnet-allow-private", "--json", "--last", "--passphrase-stdin"];
+
+/// What `latens wallet` was asked to do: the one word that is not an option or an option's value.
+/// The value after an option is never read as an action, whatever it says. Err = nothing may be done.
+fn wallet_action(args: &[String]) -> Result<&str, String> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a.starts_with("--") {
+            if !WALLET_SWITCHES.contains(&a.as_str()) && it.next().is_none() {
+                return Err(format!("{a} needs a value"));
+            }
+        } else if !WALLET_ACTIONS.contains(&a.as_str()) {
+            return Err(format!("unexpected word {a:?}"));
+        } else if found.replace(a.as_str()).is_some() {
+            return Err("more than one action given".into());
+        }
+    }
+    found.ok_or_else(|| "no action given".into())
+}
+
 fn run_wallet(args: &[String]) {
+    let action = wallet_action(args).unwrap_or_else(|e| die(format!("{e}; nothing was done (run `latens help`)")));
+    invoice_flag(args); // a bad payment ID stops here, before anything else happens
     let key_path = PathBuf::from(need(args, "--key"));
     let keys = genesis::load_wallet_keys(&key_path).unwrap_or_else(|e| die(e));
     let ps = proof_system();
@@ -767,12 +817,6 @@ fn run_wallet(args: &[String]) {
     let peers = accepted_peers(&transport, flags(args, "--peer"));
     let ble = ble_fallback_arg(args);
     let lan = lan_relay_arg(args);
-    let action = args
-        .iter()
-        .rev()
-        .find(|a| matches!(a.as_str(), "balance" | "send" | "claim" | "received" | "receipt" | "verify-receipt" | "move-all"))
-        .cloned()
-        .unwrap_or_else(|| usage());
 
     // 1. Re-verify the cached chain (never trust the cache file blindly).
     restore_cached_chain(&mut chain, &cache, Path::new(&need(args, "--genesis")), "wallet");
@@ -850,8 +894,8 @@ fn run_wallet(args: &[String]) {
         }
     }
 
-    if matches!(action.as_str(), "received" | "receipt" | "verify-receipt") {
-        match action.as_str() {
+    if matches!(action, "received" | "receipt" | "verify-receipt") {
+        match action {
             "received" => {
                 let list = payments_for(&chain, &my_view, Some(my_nk), invoice_flag(args));
                 show_received(&chain, &list, args.iter().any(|a| a == "--json"));
@@ -929,7 +973,7 @@ fn run_wallet(args: &[String]) {
 
     if action == "move-all" {
         // v0.9.8: move every coin to another wallet (e.g. a new recovery-phrase wallet), one tx per 2 notes.
-        let to = Address::parse(&need(args, "--to")).unwrap_or_else(|| die("bad --to address"));
+        let to = to_address(&need(args, "--to"));
         if to.same_wallet(&w.address()) {
             die("--to is this same wallet; nothing was sent");
         }
@@ -995,6 +1039,11 @@ fn invoice_flag(args: &[String]) -> Option<wallet::PaymentId> {
     })
 }
 
+/// A `--to` address, in either form.
+fn to_address(s: &str) -> Address {
+    Address::parse(s).unwrap_or_else(|e| die(format!("bad --to address: {e}"))).0
+}
+
 /// Who to pay, how much, and the payment ID: `--pay latens:ADDRESS?amount=..&id=..`, or
 /// `--to ADDRESS --amount X`, plus an optional `--invoice ID`.
 fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
@@ -1007,7 +1056,7 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
             }
             r.to
         }
-        None => Address::parse(&need(args, "--to")).unwrap_or_else(|| die("bad --to address")),
+        None => to_address(&need(args, "--to")),
     };
     let amount = match (req.as_ref().and_then(|r| r.amount), flag(args, "--amount")) {
         (Some(a), None) => a,
@@ -1026,7 +1075,7 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
 
 fn invoice_cli(args: &[String]) {
     let to = match flag(args, "--to") {
-        Some(a) => Address::parse(&a).unwrap_or_else(|| die("bad --to address")),
+        Some(a) => to_address(&a),
         None => genesis::load_wallet_keys(Path::new(&need(args, "--key"))).unwrap_or_else(|e| die(e)).address(),
     };
     let amount = flag(args, "--amount").map(|a| parse_ltns(&a).filter(|g| *g > 0).unwrap_or_else(|| die("bad --amount")));
@@ -1068,12 +1117,10 @@ fn load_synced_chain(args: &[String], cache: &Path) -> Blockchain {
 
 /// Watch-only: `latens watch --view-key KEY_OR_FILE --genesis G ... received|receipt|verify-receipt`.
 fn run_watch(args: &[String]) {
-    let action = args
-        .iter()
-        .rev()
-        .find(|a| matches!(a.as_str(), "received" | "receipt" | "verify-receipt"))
-        .cloned()
-        .unwrap_or_else(|| usage());
+    let action = wallet_action(args).unwrap_or_else(|e| die(e));
+    if !matches!(action, "received" | "receipt" | "verify-receipt") {
+        die(format!("a viewing key can't {action}"));
+    }
     let cache = flag(args, "--cache").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("watch.chain"));
     if action == "verify-receipt" {
         let chain = load_synced_chain(args, &cache);
@@ -1195,7 +1242,7 @@ fn check_receipt(chain: &Blockchain, args: &[String]) {
     let proof = receipt::PaymentProof::from_text(&text).unwrap_or_else(|| die("that is not a Latens payment proof (it starts with latens-proof1:)"));
     let v = proof.verify(chain).unwrap_or_else(|e| die(e));
     if let Some(a) = flag(args, "--to") {
-        let to = Address::parse(&a).unwrap_or_else(|| die("bad --to address"));
+        let to = to_address(&a);
         if zk::fr_to_bytes(&to.owner) != v.owner {
             die("NOT VALID FOR YOU: this receipt is for a payment to a different wallet, not to --to (this wallet)");
         }
@@ -1466,4 +1513,30 @@ fn demo() {
     println!("[chain] final height {}", chain.tip().header.block_number);
 
     println!("\nTo run a local devnet: `latens dev-init --dir devnet`, then `latens node` / `latens wallet` (needs I2P, Yggdrasil or Tor).");
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    #[test]
+    fn a_value_is_never_read_as_the_wallet_action() {
+        let go = |s: &str| wallet_action(&s.split(' ').map(String::from).collect::<Vec<_>>()).map(str::to_string);
+        for id in WALLET_ACTIONS {
+            assert_eq!(go(&format!("--key k --genesis g --peer p send --to a --amount 1 --fee 0.1 --invoice {id}")).unwrap(), "send");
+            assert_eq!(go(&format!("--key {id} --cache {id} balance")).unwrap(), "balance");
+            assert!(go(&format!("--key k send --to a {id}")).is_err(), "two actions");
+            assert_eq!(go(&format!("--key k send --to a --fee 1 --amount {id}")).unwrap(), "send");
+            assert_eq!(go(&format!("--key k verify-receipt --to a --proof {id}")).unwrap(), "verify-receipt");
+        }
+        assert_eq!(go("--key k received --json --invoice x").unwrap(), "received");
+        assert_eq!(go("--clearnet-allow-private receipt --last --to a").unwrap(), "receipt");
+        assert_eq!(go("--key k move-all --to a --fee 0.1").unwrap(), "move-all");
+        for line in ["--passphrase-stdin balance", "--key k balance --passphrase-stdin", "--key k send --passphrase-stdin --to a --amount 1"] {
+            assert!(go(line).is_ok(), "{line}"); // takes no value: scripts unlock protected wallets with it
+        }
+        for bad in ["--key k", "--key k send --invoice", "--key k sned --to a", "-x send", "--key k send --to a extra"] {
+            assert!(go(bad).is_err(), "{bad}");
+        }
+    }
 }
