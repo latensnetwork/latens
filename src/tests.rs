@@ -1941,7 +1941,7 @@ fn payment_id_and_request_parsing() {
     assert_eq!(parse_request(&format!("latens:{checked}?amount=1")).unwrap().to, to.short());
     let typo = format!("{}{}", &checked[..140], if checked.ends_with('0') { '1' } else { '0' });
     assert!(parse_request(&format!("latens:{typo}?amount=1")).is_none());
-    assert!(req.starts_with("latens:ltnsq"));
+    assert!(req.starts_with("latens:ltnsqr"));
     assert!(parse_request("latens:zz").is_none());
     assert!(parse_request(&format!("latens:{}?amount=0", to.to_hex())).is_none());
     assert!(parse_request(&format!("latens:{}?amount=1&amount=2", to.to_hex())).is_none());

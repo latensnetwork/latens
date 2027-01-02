@@ -762,7 +762,7 @@ fn join(args: &[String]) {
     };
     let pass = unlock_or_protect(&key, host_key_exists, just_made);
     let mut addr_cmd = Command::new(me());
-    addr_cmd.args(["address", "--all", "--key"]).arg(&key);
+    addr_cmd.args(["address", "--all", "--key"]).arg(&key).arg("--genesis").arg(&genesis);
     let addr_out = output_with_pass(addr_cmd, pass.as_deref())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();

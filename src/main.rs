@@ -91,13 +91,14 @@ fn usage() -> ! {
                                        passphrase, or read one line from standard input with --passphrase-stdin).
                                        --remove-plain-backup: for a file that is already protected, delete the
                                        FILE.plain-backup an older version left (checks first, then asks)
-  latens address --key WALLET_FILE [--long | --checked | --all]
-                                       Your address. --long = the quantum-safe one (ltnsq..., v0.10), best to share.
+  latens address --key WALLET_FILE [--long | --checked | --all] [--genesis G]
+                                       Your address. --long = the quantum-safe one (ltnsqr..., v0.10; on the testnet
+                                       ltnsq...), best to share.
                                        Without it: the short one (128 hex characters, no typo check), for older
                                        wallets, free claims and the buy website; --checked = the short one with typo
                                        protection (ltnsm..., v0.9.12 and newer). Everywhere below, ADDRESS can be
                                        any of them
-  latens invoice (--key WALLET_FILE | --to ADDRESS) [--amount 5] [--id trade-5|auto]
+  latens invoice (--key WALLET_FILE | --to ADDRESS) [--amount 5] [--id trade-5|auto] [--genesis G]
                                        Prints a payment request: latens:ADDRESS?amount=5&id=trade-5
                                        (the id rides inside the encrypted memo; 1-16 letters/digits . _ -)
   latens view-key --key WALLET_FILE   Prints the viewing key: sees INCOMING payments only, cannot spend
@@ -328,6 +329,7 @@ fn proof_system() -> Arc<ProofSystem> {
 
 fn load_chain(genesis: &Path, ps: &Arc<ProofSystem>) -> Blockchain {
     let spec = GenesisFile::load(genesis).and_then(|g| g.to_spec()).unwrap_or_else(|e| die(e));
+    wallet::set_network(&spec.chain_id);
     let mut chain = Blockchain::new(ps.clone(), spec).unwrap_or_else(|e| die(format!("bad genesis: {e:?}")));
     // v0.10 test chains only: the height from which memos must be hybrid (post-quantum).
     // Mainnet and the public testnet refuse this; their heights are fixed in the code.
@@ -352,6 +354,7 @@ fn main() {
         Some("wallet-restore") => phrase::cli_restore(&args[1..]).unwrap_or_else(|e| die(e)),
         Some("voucher") => voucher_cli(&args[1..]),
         Some("address") => {
+            network_for_addresses(&args);
             let k = genesis::load_wallet_keys(Path::new(&need(&args, "--key"))).unwrap_or_else(|e| die(e));
             // Short (128 hex) by default, as before: claims and older wallets use it.
             // `--long` prints the v0.10 quantum-safe address (fingerprint on stderr);
@@ -424,6 +427,7 @@ fn voucher_cli(args: &[String]) {
     use ed25519_dalek::Signer;
     let sk = genesis::load_validator_key(Path::new(&need(args, "--key"))).unwrap_or_else(|e| die(e));
     let spec = GenesisFile::load(Path::new(&need(args, "--genesis"))).and_then(|g| g.to_spec()).unwrap_or_else(|e| die(e));
+    wallet::set_network(&spec.chain_id);
     if sk.verifying_key() != spec.voucher_key {
         die("--key is not the voucher key in this genesis file");
     }
@@ -963,7 +967,7 @@ fn run_wallet(args: &[String]) {
             // address, and those coins are lost) and get no quantum-safe protection.
             eprintln!(
                 "[wallet] WARNING: paying a SHORT address. It has no typo check: make sure every character is right \
-                 (better: ask for their long ltnsq... address and compare its fingerprint). Payments to it are not quantum-safe."
+                 (better: ask for their long (ltnsq...) address and compare its fingerprint). Payments to it are not quantum-safe."
             );
         }
         let fee = parse_ltns(&need(args, "--fee")).unwrap_or_else(|| die("bad --fee"));
@@ -1093,7 +1097,17 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
     (to, amount, id)
 }
 
+/// `address` and `invoice` need no chain, but a long address belongs to one network: the one of --genesis, else of
+/// the network/ folder next to this program, else mainnet.
+fn network_for_addresses(args: &[String]) {
+    let beside = || std::env::current_exe().ok().map(|e| e.with_file_name("network").join("genesis.json")).filter(|p| p.is_file());
+    if let Some(g) = flag(args, "--genesis").map(PathBuf::from).or_else(beside) {
+        wallet::set_network(&GenesisFile::load(&g).unwrap_or_else(|e| die(e)).chain_id);
+    }
+}
+
 fn invoice_cli(args: &[String]) {
+    network_for_addresses(args);
     let to = match flag(args, "--to") {
         Some(a) => to_address(&a),
         None => genesis::load_wallet_keys(Path::new(&need(args, "--key"))).unwrap_or_else(|e| die(e)).address(),

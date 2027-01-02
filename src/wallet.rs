@@ -179,16 +179,39 @@ impl Address {
                 b.extend_from_slice(&fr_to_bytes(&self.owner));
                 b.extend_from_slice(&self.enc_pk);
                 b.extend_from_slice(pk);
-                let check = long_address_checksum(&b);
+                let net = LongNet::ours();
+                let check = net.checksum(&b);
                 b.extend_from_slice(&check);
-                format!("{LONG_ADDRESS_PREFIX}{}", base58_encode(&b))
+                format!("{}{}", net.prefix(), base58_encode(&b))
             }
             None => self.to_hex(),
         }
     }
 
-    /// Reads the long form (`ltnsq...`, without the prefix here).
-    fn parse_long(body: &str) -> Result<Self, &'static str> {
+    /// Reads a long address of our network. One of the other network is named as such and refused: a wallet has the
+    /// same keys on both, but the coins of a mistaken payment would be on the wrong one.
+    fn parse_long(s: &str, net: LongNet) -> Result<Self, &'static str> {
+        // `ltnsqr` also starts with `ltnsq` ('r' is a base58 character), so the prefix alone does not settle it:
+        // the check characters do, they are computed differently on the two networks.
+        let ours = s.strip_prefix(net.prefix()).map(|body| Self::parse_long_body(body, net));
+        match ours {
+            Some(Ok(a)) => return Ok(a),
+            _ if s.strip_prefix(net.other().prefix()).is_some_and(|body| Self::parse_long_body(body, net.other()).is_ok()) => {
+                return Err(match net {
+                    LongNet::Mainnet => "this is a Latens TESTNET address; this wallet is for mainnet. Ask for their mainnet address",
+                    LongNet::Testnet => "this is a Latens mainnet address; this wallet is for the test network. Ask for their testnet address",
+                });
+            }
+            _ => {}
+        }
+        match ours {
+            Some(r) => r,
+            // (on mainnet: starts with ltnsq, but not with ltnsqr, and is no whole testnet address either)
+            None => Err("this is not a complete Latens address. Mainnet long addresses start with ltnsqr. Copy all of it again"),
+        }
+    }
+
+    fn parse_long_body(body: &str, net: LongNet) -> Result<Self, &'static str> {
         const CUT: &str = "this long address is not complete. Copy all of it again (about 1,700 characters)";
         // 1,256 bytes are about 1,715 base58 characters; refuse anything far longer before the
         // (quadratic) decode, so a pasted giant "address" can't hang the wallet.
@@ -197,7 +220,7 @@ impl Address {
         }
         let b = base58_decode(body).filter(|b| b.len() == LONG_ADDRESS_BYTES + 4).ok_or(CUT)?;
         let (payload, check) = b.split_at(LONG_ADDRESS_BYTES);
-        if long_address_checksum(payload)[..] != check[..] {
+        if net.checksum(payload)[..] != check[..] {
             return Err("this address has a typo: its check characters don't match. Copy all of it again");
         }
         let keys = || {
@@ -232,12 +255,13 @@ impl Address {
         format!("{CHECKED_PREFIX}{h}{c}")
     }
 
-    /// Reads an address a person typed or pasted: the long quantum-safe form (`ltnsq`), the checked short form
+    /// Reads an address a person typed or pasted: the long quantum-safe form (`ltnsqr`, on the
+    /// testnet `ltnsq`), the checked short form
     /// (`ltnsm`), or the plain 128-hex one (which has no typo protection). `true` = a typo would have been noticed.
     /// Capital letters are fine in the two short forms; the long form is case-sensitive.
     pub fn parse(s: &str) -> Result<(Self, bool), &'static str> {
-        if let Some(body) = s.trim().strip_prefix(LONG_ADDRESS_PREFIX) {
-            return Self::parse_long(body).map(|a| (a, true));
+        if s.trim().starts_with(LongNet::Testnet.prefix()) {
+            return Self::parse_long(s.trim(), LongNet::ours()).map(|a| (a, true));
         }
         let s = s.trim().to_ascii_lowercase();
         let Some(body) = s.strip_prefix(CHECKED_PREFIX) else {
@@ -265,8 +289,8 @@ fn address_check(hex128: &str) -> String {
     hex::encode(&d[..4])
 }
 
-/// Long addresses start with this ("q" for quantum-safe), then base58 (no 0, O, I or l).
-pub const LONG_ADDRESS_PREFIX: &str = "ltnsq";
+/// Mainnet long addresses start with this ("qr" for quantum-resistant), then base58 (no 0, O, I or l).
+pub const LONG_ADDRESS_PREFIX: &str = "ltnsqr";
 /// owner tag + X25519 key + ML-KEM key.
 const LONG_ADDRESS_BYTES: usize = 32 + 32 + KEM_PK_LEN;
 /// Longest base58 body Address::parse will try to decode.
@@ -278,9 +302,38 @@ pub fn enc_pk_ok(pk: &[u8; 32]) -> bool {
     StaticSecret::from([0x42u8; 32]).diffie_hellman(&PublicKey::from(*pk)).was_contributory()
 }
 
-fn long_address_checksum(payload: &[u8]) -> [u8; 4] {
-    let d = blake3::derive_key("latens long address checksum v1", payload);
-    [d[0], d[1], d[2], d[3]]
+/// Which network's long addresses this program writes and accepts. Mainnet unless `set_network` said otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongNet {
+    Mainnet,
+    /// The public testnet and every practice chain.
+    Testnet,
+}
+
+static TEST_CHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call once the network file is read, before any address is read or shown.
+pub fn set_network(chain_id: &str) {
+    TEST_CHAIN.store(chain_id != crate::chain::MAINNET_CHAIN_ID, std::sync::atomic::Ordering::SeqCst);
+}
+
+impl LongNet {
+    fn ours() -> Self {
+        if TEST_CHAIN.load(std::sync::atomic::Ordering::SeqCst) { Self::Testnet } else { Self::Mainnet }
+    }
+    fn other(self) -> Self {
+        if self == Self::Mainnet { Self::Testnet } else { Self::Mainnet }
+    }
+    /// "qr" for quantum-resistant.
+    pub fn prefix(self) -> &'static str {
+        if self == Self::Mainnet { LONG_ADDRESS_PREFIX } else { "ltnsq" }
+    }
+    fn checksum(self, payload: &[u8]) -> [u8; 4] {
+        // the testnet's string is the one it has used since December 2026
+        let domain = if self == Self::Mainnet { "latens mainnet long address checksum v1" } else { "latens long address checksum v1" };
+        let d = blake3::derive_key(domain, payload);
+        [d[0], d[1], d[2], d[3]]
+    }
 }
 
 const B58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -1045,7 +1098,7 @@ mod rt1_poc {
         }
         assert!(flipped > 3);
         // leading/trailing junk, extra '1', unicode look-alikes
-        assert!(Address::parse(&format!("ltnsq1{}", &t[5..])).is_err());
+        assert!(Address::parse(&format!("ltnsqr1{}", &t[6..])).is_err());
         assert!(Address::parse(&t.replacen('A', "\u{0391}", 1)).is_err());
         // view2 round trip
         let vt = vk.to_text();
@@ -1100,6 +1153,36 @@ mod low_findings_tests {
         let blind = Fr::from(5u64);
         assert!(encrypt_memo(&mut rng(), &forged, 1, &blind, &NO_PAYMENT_ID, MemoFormat::Classic).is_none());
         assert!(Address::parse(&a.to_text()).is_ok());
+    }
+
+    /// The two networks' long addresses are never mixed up, also when a testnet one happens to start like a
+    /// mainnet one (`ltnsq` + `r...`).
+    #[test]
+    fn long_addresses_belong_to_one_network() {
+        let on = |a: &Address, net: LongNet| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&fr_to_bytes(&a.owner));
+            b.extend_from_slice(&a.enc_pk);
+            b.extend_from_slice(&a.kem_pk.unwrap());
+            let c = net.checksum(&b);
+            b.extend_from_slice(&c);
+            format!("{}{}", net.prefix(), base58_encode(&b))
+        };
+        let mut looks_like_mainnet = 0;
+        for i in 0..300 {
+            let a = Keys::from_seed(&format!("net {i}")).address();
+            let (main, test) = (on(&a, LongNet::Mainnet), on(&a, LongNet::Testnet));
+            looks_like_mainnet += test.starts_with("ltnsqr") as u32;
+            assert_eq!(a.to_text(), main, "mainnet unless told otherwise");
+            assert_eq!(Address::parse_long(&main, LongNet::Mainnet), Ok(a));
+            assert_eq!(Address::parse_long(&test, LongNet::Testnet), Ok(a), "today's testnet addresses still work");
+            assert!(Address::parse_long(&test, LongNet::Mainnet).unwrap_err().contains("TESTNET address"));
+            assert!(Address::parse_long(&main, LongNet::Testnet).unwrap_err().contains("mainnet address"));
+            // changing only the start does not turn one into the other
+            assert!(Address::parse_long(&format!("ltnsqr{}", &test[5..]), LongNet::Mainnet).is_err());
+            assert!(Address::parse_long(&format!("ltnsq{}", &main[6..]), LongNet::Testnet).is_err());
+        }
+        println!("{looks_like_mainnet} of 300 testnet addresses start with ltnsqr");
     }
 
     /// How much one memo's ML-KEM slot looks like a real ciphertext (above 0) or like plain random bytes
@@ -1189,7 +1272,7 @@ mod low_findings_tests {
         let a = Address::from_hex(h).unwrap();
         assert_eq!(a.to_checked(), format!("ltnsm{h}00480e15"));
         // a testnet address (ltnsq...) is refused by name, and a checked mainnet one is no 128-hex address
-        assert!(Address::parse("ltnsq2vXkT9").unwrap_err().contains("not complete"));
+        assert!(Address::parse("ltnsq2vXkT9").unwrap_err().contains("not a complete"));
         assert!(Address::parse(&a.to_checked().replace("ltnsm", "ltnsq")).is_err());
         assert!(Address::from_hex(&a.to_checked()).is_none());
         // forged low-order key with a right check: still refused

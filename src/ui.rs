@@ -91,7 +91,7 @@ pub struct Config {
     /// This wallet's short receiving address (128 hex chars): free claims and wallets older
     /// than v0.10 use it.
     pub address: String,
-    /// The v0.10 long (quantum-safe) address, `ltnsq...`; empty if unknown.
+    /// The v0.10 long (quantum-safe) address, `ltnsqr...` (testnet `ltnsq...`); empty if unknown.
     pub long_address: String,
     /// 16-character fingerprint of the long address, e.g. "abcd-efgh-ijkl-mnop".
     pub fingerprint: String,
@@ -922,6 +922,7 @@ fn open_in_browser(url: &str) {
 
 /// Starts the app and serves it until the user quits. Call from the main thread.
 pub fn run(cfg: Config) -> io::Result<()> {
+    crate::wallet::set_network(&cfg.chain_id);
     let listener = TcpListener::bind(("127.0.0.1", PREFERRED_PORT)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/?t={}", cfg.token);
@@ -1247,7 +1248,7 @@ mod rt1_poc {
             assert_eq!(argv[..3], ["send".to_string(), "--to".into(), given.clone()], "the wallet gets one clean form");
         }
         let typo = format!("{}{}", &checked[..140], if checked.ends_with('0') { '1' } else { '0' });
-        for (bad, why) in [(typo, "typo"), (checked.replace("ltnsm", "ltnsq"), "not complete"), (long[..900].into(), "not complete"), (format!("{}{}", &long[..long.len() - 1], if long.ends_with('2') { '3' } else { '2' }), "typo"), (hex[1..].into(), "not a complete"), (String::new(), "not a complete")] {
+        for (bad, why) in [(typo, "typo"), (checked.replace("ltnsm", "ltnsq"), "not a complete"), (long[..900].into(), "not complete"), (format!("{}{}", &long[..long.len() - 1], if long.ends_with('2') { '3' } else { '2' }), "typo"), (hex[1..].into(), "not a complete"), (String::new(), "not a complete")] {
             for path in ["/api/address", "/api/send"] {
                 let (st, v) = call(&sh, &l, post(path, &format!("to={bad}&amount=1&fee=0.001"), port));
                 assert!(st.contains("400") && v["error"].as_str().unwrap().contains(why), "{path} {why}: {v}");

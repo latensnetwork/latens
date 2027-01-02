@@ -550,7 +550,7 @@ def do_send(cfg: Cfg, to: str, amount: str, ref: str, timeout: int) -> Result:
 
 
 def plain_address(s: Optional[str]) -> Optional[str]:
-    """One clean form of a Latens address, or None. Long addresses ("ltnsq...", v0.10) stay as they are (the CLI checks
+    """One clean form of a Latens address, or None. Long addresses ("ltnsqr...", on the testnet "ltnsq...", v0.10) stay as they are (the CLI checks
     their check characters); the short 128-character form (no typo protection) and the checked short form ("ltnsm" + the
     128 characters + 8 check characters, which must match) become the 128 characters. The same wallet's long and short
     address are two different payees here: list the one that is really used."""
@@ -613,7 +613,8 @@ def own_address(cfg: Cfg) -> Optional[str]:
     stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
     try:
         # v0.10: the long (quantum-safe, typo-checked) address, the same one `latens invoice` writes.
-        cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key), "--long"], input=stdin_data,
+        cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key), "--long",
+                             "--genesis", str(cfg.genesis)], input=stdin_data,
                             capture_output=True, text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
     except subprocess.TimeoutExpired:
         return None
@@ -630,7 +631,7 @@ def do_invoice(cfg: Cfg, amount: str, label: Optional[str]) -> Result:
         inv_id = "inv-" + os.urandom(6).hex()
     stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
     try:
-        cp = subprocess.run([str(cfg.bin), "invoice", "--key", str(cfg.key), "--amount", amount, "--id", inv_id],
+        cp = subprocess.run([str(cfg.bin), "invoice", "--key", str(cfg.key), "--genesis", str(cfg.genesis), "--amount", amount, "--id", inv_id],
                             input=stdin_data, capture_output=True, text=True, timeout=30, env=child_env(cfg),
                             cwd=str(cfg.bin.parent))
     except subprocess.TimeoutExpired:
@@ -856,7 +857,8 @@ def main() -> int:
     if a.command == "address":
         stdin_data = cfg.passphrase + "\n" if cfg.passphrase is not None else None
         try:
-            cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key), "--long"], input=stdin_data,
+            cp = subprocess.run([str(cfg.bin), "address", "--key", str(cfg.key), "--long",
+                             "--genesis", str(cfg.genesis)], input=stdin_data,
                                 capture_output=True, text=True, timeout=30, env=child_env(cfg), cwd=str(cfg.bin.parent))
         except subprocess.TimeoutExpired:
             return finish(Result("timeout_unknown", "address lookup timed out"), 3)
@@ -946,7 +948,7 @@ def main() -> int:
     amount = finite_decimal(a.amount) if a.amount and AMOUNT_RE.fullmatch(a.amount) else None
     fee = finite_decimal(a.fee) if AMOUNT_RE.fullmatch(a.fee or "") else None
     if not a.to or not ADDR_RE.fullmatch(a.to):
-        problems.append("--to must be a Latens address: a long one (ltnsq...), 128 hex characters, or the ltnsm... form without a typo")
+        problems.append("--to must be a Latens address: a long one (ltnsqr...), 128 hex characters, or the ltnsm... form without a typo")
     elif not rules.allow_any_payee and not rules.payees:
         problems.append(NO_PAYEES)
     elif not rules.allow_any_payee and norm_addr(a.to) not in rules.payees:

@@ -196,8 +196,9 @@ SHA-256 of `latens mainnet address v1:` and the 128 characters). Every place tha
 - The wallet still shows, copies and puts in invoices the 128-character form, because wallets before v0.9.12 and
   the buy website read only that. The protected form is on the Receive tab, or `latens address --key FILE --checked`.
 - It is only a way of writing: keys, files and the chain are the same as before.
-- v0.10 testnet long addresses start with `ltnsq` and are refused by name; the testnet does not read `ltnsm`. The
-  128-character form is the same on both networks, so it can't tell them apart.
+- v0.10 long (quantum-resistant) addresses start with `ltnsqr` on mainnet and with `ltnsq` on the testnet. Their check
+  characters are computed differently, so each network refuses the other's by name. The 128-character form is the
+  same on both networks, so it can't tell them apart.
 
 ## The free claim and your privacy (`src/claim.rs`)
 
