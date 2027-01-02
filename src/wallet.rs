@@ -733,6 +733,11 @@ pub struct ViewKey {
 }
 
 impl ViewKey {
+    /// False for a `latens-view1:` key from before v0.10.
+    pub fn sees_long_address_payments(&self) -> bool {
+        self.kem.is_some()
+    }
+
     /// Shareable text form: `latens-view2:` + hex(view secret || owner tag || ML-KEM seed)
     /// (`latens-view1:` without the seed for old keys). It lets whoever holds it SEE every
     /// payment ever received by this wallet. It cannot spend, and it cannot be revoked once

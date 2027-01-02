@@ -1164,6 +1164,12 @@ fn run_watch(args: &[String]) {
     let raw = need(args, "--view-key");
     let text = if Path::new(&raw).is_file() { std::fs::read_to_string(&raw).unwrap_or_else(|e| die(e)) } else { raw };
     let vk = wallet::ViewKey::from_text(&text).unwrap_or_else(|| die("that is not a Latens viewing key (it starts with latens-view2: or latens-view1:)"));
+    if !vk.sees_long_address_payments() {
+        eprintln!(
+            "[watch] WARNING: this is an old viewing key (latens-view1:). It can't show payments to the wallet's long address, \
+             so the list below can be incomplete. Ask the owner for a new one: latens view-key --key WALLET_FILE"
+        );
+    }
     let chain = load_synced_chain(args, &cache);
     if action == "received" {
         let list = payments_for(&chain, &vk, None, invoice_flag(args));

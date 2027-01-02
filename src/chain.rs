@@ -1407,9 +1407,8 @@ impl Blockchain {
     fn refresh_memo_len(&mut self) {
         let next = self.next_memo_format();
         self.state.memo_len = next.memo_len();
-        if next == MemoFormat::Hybrid {
-            HYBRID_MEMOS_NEXT.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        // (both ways: a reorg can put the tip back before the switch)
+        HYBRID_MEMOS_NEXT.store(next == MemoFormat::Hybrid, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn new(
@@ -1715,6 +1714,7 @@ impl Blockchain {
                 self.blocks.truncate(snap.height as usize + 1);
                 self.blocks.extend(tail);
                 (self.state, self.total_released, self.total_burned, self.snapshots, self.penalties, self.claims) = backup;
+                self.refresh_memo_len();
                 Err(e)
             }
         }
