@@ -1098,9 +1098,13 @@ fn send_target(args: &[String]) -> (Address, u64, wallet::PaymentId) {
 }
 
 /// `address` and `invoice` need no chain, but a long address belongs to one network: the one of --genesis, else of
-/// the network/ folder next to this program, else mainnet.
+/// the network file next to this program (network/genesis.json, or genesis.json as the testnet bots keep it), else
+/// mainnet.
 fn network_for_addresses(args: &[String]) {
-    let beside = || std::env::current_exe().ok().map(|e| e.with_file_name("network").join("genesis.json")).filter(|p| p.is_file());
+    let beside = || {
+        let exe = std::env::current_exe().ok()?;
+        [exe.with_file_name("network").join("genesis.json"), exe.with_file_name("genesis.json")].into_iter().find(|p| p.is_file())
+    };
     if let Some(g) = flag(args, "--genesis").map(PathBuf::from).or_else(beside) {
         wallet::set_network(&GenesisFile::load(&g).unwrap_or_else(|e| die(e)).chain_id);
     }
