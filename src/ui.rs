@@ -181,6 +181,8 @@ struct State {
     balance_at: Option<Instant>,
     balance_unix: u64,
     job: Job,
+    /// Something about the coins the user must see (a payment cancelled at the quantum-safe switch).
+    notice: String,
     log: String,
     upd: UpdState,
     /// Set after a send so the next auto-refresh happens right away.
@@ -199,6 +201,11 @@ struct Shared {
 // ---------------------------------------------------------------------------------------
 // parsing / validation (pure, unit-tested)
 // ---------------------------------------------------------------------------------------
+
+/// The wallet's line about payments cancelled at the quantum-safe switch, if it printed one.
+pub fn switch_notice(out: &str) -> String {
+    out.lines().filter_map(|l| l.trim().strip_prefix("[wallet] ")).find(|l| l.contains(crate::wallet::CANCELLED_AT_SWITCH)).unwrap_or_default().to_string()
+}
 
 /// Reads the wallet's status line:
 /// `[wallet] online | height 12 | balance 2990000 LTNS | pending sends 0`
@@ -447,12 +454,13 @@ fn state_json(sh: &Shared) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"address\":{},\"address_checked\":{},\"long_address\":{},\"fingerprint\":{},\"plain_backup\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"release_keys\":[{}],\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
+        "{{\"address\":{},\"address_checked\":{},\"long_address\":{},\"fingerprint\":{},\"plain_backup\":{},\"notice\":{},\"host\":{},\"networks\":[{}],\"balance\":{},\"job\":{{\"kind\":{},\"running\":{},\"ok\":{},\"message\":{}}},\"version\":\"{}\",\"release_keys\":[{}],\"update\":{},\"ai\":{{\"running\":{},\"ok\":{},\"text\":{}}},\"log\":{}}}",
         jstr(&sh.cfg.address),
         jstr(&Address::from_hex(&sh.cfg.address).map(|a| a.to_checked()).unwrap_or_default()),
         jstr(&sh.cfg.long_address),
         jstr(&sh.cfg.fingerprint),
         jstr(sh.cfg.plain_backup.as_deref().unwrap_or_default()),
+        jstr(&st.notice),
         sh.cfg.host_machine,
         nets_json,
         bal,
@@ -491,6 +499,7 @@ fn start_job(sh: &Arc<Shared>, kind: &'static str, args: Vec<String>) -> bool {
             st.balance = Some(b);
             st.balance_at = Some(Instant::now());
             st.balance_unix = now_unix();
+            st.notice = switch_notice(&out);
         }
         st.log = out.clone();
         st.job = match kind {
@@ -961,6 +970,13 @@ mod tests {
             assert!(!p.contains(MAINNET_NOTE) && !p.contains("<!--"), "{id}");
             assert!(p.contains("MINFEE = 1000000n") && p.contains("value=\"0.001\""), "{id}: page fee default must match MIN_RELAY_FEE");
         }
+    }
+
+    #[test]
+    fn a_payment_cancelled_at_the_switch_is_shown() {
+        let out = format!("[wallet] 1 {}. The coins are back.\n[wallet] online | height 9 | balance 1 LTNS | pending sends 0", crate::wallet::CANCELLED_AT_SWITCH);
+        assert!(switch_notice(&out).starts_with("1 payment(s)"));
+        assert_eq!(switch_notice("[wallet] online | height 9 | balance 1 LTNS | pending sends 0"), "");
     }
 
     #[test]

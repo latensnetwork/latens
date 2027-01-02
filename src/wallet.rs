@@ -25,8 +25,8 @@
 //! reading it needs both broken. Every wallet has an ML-KEM key derived from its spending key
 //! `nk` (never from the X25519 secret, which a quantum computer could recover from the
 //! address). Addresses with that key ("long" addresses) get hybrid memos; old 128-hex
-//! addresses stay payable with the X25519 part only, their ML-KEM slot filled with random
-//! bytes so all memos still look alike.
+//! addresses stay payable with the X25519 part only, their ML-KEM slot filled with a
+//! ciphertext for a throwaway key so all memos still look alike.
 
 use crate::chain::{build_transfer, Block, Blockchain, Hash, MerkleTree, SpendError, ZKTransaction};
 use crate::zk::{fr_from_bytes, fr_from_uniform, fr_to_bytes, owner_of, random_fr, Fr, Note, ProofSystem, N_IN, N_OUT};
@@ -58,6 +58,10 @@ pub const KEM_SEED_LEN: usize = 64;
 /// Hybrid memo (from the activation height): ephemeral X25519 pk + ML-KEM ciphertext +
 /// ciphertext + tag = 1192 bytes.
 pub const MEMO_LEN_V2: usize = 32 + KEM_CT_LEN + MEMO_PLAINTEXT_LEN + 16;
+
+/// The wallet prints this and the wallet page looks for it.
+pub const CANCELLED_AT_SWITCH: &str =
+    "payment(s) you sent just before the quantum-safe switch were not mined in time and were cancelled";
 
 /// Which memo layout a transaction must use. The chain decides by block height; every memo in
 /// a block has the same length, so a memo never shows what kind of address was paid.
@@ -480,9 +484,14 @@ pub fn encrypt_memo<R: RngCore + CryptoRng>(
                 k
             }
             None => {
-                // Old short address: same length, random bytes where the ML-KEM ciphertext goes.
-                let mut filler = vec![0u8; KEM_CT_LEN];
-                rng.fill_bytes(&mut filler);
+                // Old short address: a real ML-KEM ciphertext, made for a throwaway key nobody has. Plain random
+                // bytes would not do: a real ciphertext is not uniform (see the test
+                // a_memo_does_not_show_what_kind_of_address_was_paid), so anyone could tell the two apart.
+                let mut seed = [0u8; KEM_SEED_LEN];
+                rng.fill_bytes(&mut seed);
+                let (filler, mut unused) = kem_encapsulate(&KemSecret::from_seed(seed).pk)?;
+                seed.zeroize();
+                unused.zeroize();
                 out.extend_from_slice(&filler);
                 memo_key_v2(shared.as_bytes(), None, &epk, &filler, &to.enc_pk)
             }
@@ -1091,6 +1100,41 @@ mod low_findings_tests {
         let blind = Fr::from(5u64);
         assert!(encrypt_memo(&mut rng(), &forged, 1, &blind, &NO_PAYMENT_ID, MemoFormat::Classic).is_none());
         assert!(Address::parse(&a.to_text()).is_ok());
+    }
+
+    /// How much one memo's ML-KEM slot looks like a real ciphertext (above 0) or like plain random bytes
+    /// (below 0). ML-KEM-768 packs 768 numbers below 3329 into 10 bits each, so 257 of the 1,024 values come
+    /// up 4/3 as often as the rest. Random bytes don't do that.
+    fn looks_like_a_ciphertext(memo: &[u8]) -> f64 {
+        let twice: HashSet<u16> = {
+            let mut n = [0u8; 1024];
+            (0..3329u32).for_each(|x| n[((x * 1024 + 1664) / 3329 % 1024) as usize] += 1);
+            (0..1024u16).filter(|i| n[*i as usize] == 4).collect()
+        };
+        assert_eq!(twice.len(), 257);
+        let u = &memo[32..32 + 960]; // three polynomials, 256 x 10 bits each
+        (0..768)
+            .map(|i| {
+                let v = (0..10).fold(0u16, |v, b| v | ((u[(i * 10 + b) / 8] >> ((i * 10 + b) % 8)) as u16 & 1) << b);
+                (if twice.contains(&v) { 4.0f64 } else { 3.0 } * 1024.0 / 3329.0).ln()
+            })
+            .sum()
+    }
+
+    /// Anyone can read the memos on the chain. They must not show whether an old short address or a long one
+    /// was paid (that would also single out the payment from the change).
+    #[test]
+    fn a_memo_does_not_show_what_kind_of_address_was_paid() {
+        let mut rng = crate::net::os_rng();
+        let to = Keys::from_seed("which address").address();
+        let blind = random_fr(&mut rng);
+        let share = |to: &Address, rng: &mut _| {
+            let n = (0..300).filter(|_| looks_like_a_ciphertext(&encrypt_memo(rng, to, 5, &blind, &NO_PAYMENT_ID, MemoFormat::Hybrid).unwrap()) > 0.0).count();
+            n as f64 / 300.0
+        };
+        let (long, short) = (share(&to, &mut rng), share(&to.short(), &mut rng));
+        println!("look like a real ciphertext: long {long:.3}, short {short:.3}");
+        assert!(long > 0.9 && short > 0.9, "long {long:.3}, short {short:.3}: a reader of the chain can tell them apart");
     }
 
     #[test]

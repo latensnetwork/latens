@@ -674,6 +674,31 @@ fn run_node(args: &[String]) {
 }
 
 // ------------------------------------------------------------
+/// What became of a payment in the outbox, as far as our copy of the chain shows.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SentTx {
+    Waiting,
+    /// Mined, or can never be mined: nothing left to do.
+    Finished,
+    /// Made in the old memo format but not mined before the quantum-safe switch, so it never can be. Its
+    /// coins are spendable again (they were never spent on the chain).
+    CancelledAtSwitch,
+}
+
+pub(crate) fn sent_tx_fate(state: &chain::ChainState, tx: &ZKTransaction, online: bool) -> SentTx {
+    // First of all: is it mined? The outbox keeps a payment after it arrived, and after the switch every older
+    // payment has the wrong memo length too. Calling one of those "cancelled" would make people pay twice.
+    if tx.nullifiers.iter().any(|n| state.is_spent(n)) {
+        return SentTx::Finished;
+    }
+    match state.validate_tx_cheap(tx) {
+        Ok(()) => SentTx::Waiting,
+        Err(TxError::UnknownAnchor) if !online => SentTx::Waiting, // the anchor is expired only once we're synced
+        Err(TxError::BadMemoLength) => SentTx::CancelledAtSwitch,
+        Err(_) => SentTx::Finished,
+    }
+}
+
 // Light wallet over the multi-transport, with a verified local chain cache and an outbox
 // ------------------------------------------------------------
 /// One block as stored in blocks.log (same bincode options as chain.bin).
@@ -847,21 +872,16 @@ fn run_wallet(args: &[String]) {
     // 3. Outbox: txs we sent that aren't mined yet.
     let mut outbox: Vec<ZKTransaction> = read_bincode(&outbox_path).unwrap_or_default();
     let mut cancelled_at_switch = 0usize;
-    outbox.retain(|tx| match chain.state.validate_tx_cheap(tx) {
-        Ok(()) => true,
-        Err(TxError::UnknownAnchor) => !online, // anchor expired once we're synced
-        Err(TxError::BadMemoLength) => {
-            // Made in the old memo format but not mined before the quantum-safe switch: it can
-            // never be mined now. Its coins are spendable again (they were never spent on chain).
-            cancelled_at_switch += 1;
-            false
-        }
-        Err(_) => false, // mined (nullifier spent) or invalid
+    outbox.retain(|tx| {
+        let fate = sent_tx_fate(&chain.state, tx, online);
+        cancelled_at_switch += (fate == SentTx::CancelledAtSwitch) as usize;
+        fate == SentTx::Waiting
     });
     if cancelled_at_switch > 0 {
         eprintln!(
-            "[wallet] {cancelled_at_switch} payment(s) you sent just before the quantum-safe switch were not mined in time and were cancelled. \
-             The coins are back in your balance. Please send again."
+            "[wallet] {cancelled_at_switch} {}. \
+             The coins are back in your balance. Please send again.",
+            wallet::CANCELLED_AT_SWITCH
         );
     }
     if online {

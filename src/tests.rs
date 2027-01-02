@@ -2526,6 +2526,8 @@ fn hybrid_memos_activate_at_the_chosen_height() {
     step(&w, &mut c, vec![tx1], G0 + SLOT);
 
     // Block 2: a classic tx built now would be fine; keep one aside to try after the switch.
+    // (an old payment that arrived stays in the outbox; remember it for the check after the switch)
+    let arrived = c.blocks[1].transactions[0].clone();
     alice.sync(&c);
     let late_classic = alice.send(&ps, &c.state.tree, &carol.address(), LTNS, LTNS / 1000, &mut rng).unwrap();
     step(&w, &mut c, vec![], G0 + SLOT * 2);
@@ -2533,6 +2535,12 @@ fn hybrid_memos_activate_at_the_chosen_height() {
     // Block 3 needs hybrid memos: the mempool rule already says so, and the old tx is refused.
     assert_eq!(c.next_memo_format(), MemoFormat::Hybrid);
     assert!(matches!(c.state.validate_tx_cheap(&late_classic), Err(TxError::BadMemoLength)));
+    // The wallet says "cancelled, send it again" only about the one that never arrived. (Both have the old
+    // memo length; telling people to repeat a payment that did arrive would make them pay twice.)
+    for online in [true, false] {
+        assert_eq!(crate::sent_tx_fate(&c.state, &arrived, online), crate::SentTx::Finished);
+        assert_eq!(crate::sent_tx_fate(&c.state, &late_classic, online), crate::SentTx::CancelledAtSwitch);
+    }
     alice.sync(&c);
     assert_eq!(alice.memo_format(), MemoFormat::Hybrid);
     let to_long = alice.send(&ps, &c.state.tree, &carol.address(), 20 * LTNS, LTNS / 1000, &mut rng).unwrap();

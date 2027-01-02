@@ -159,6 +159,7 @@ footer { margin-top: 26px; }
     </button>
     <p class="meta" id="meta" role="status"></p>
     <p class="result bad" id="plain" role="status" hidden></p>
+    <p class="result bad" id="notice" role="status" hidden></p>
     <div class="row"><button class="btn" id="refresh" type="button">Refresh</button></div>
   </section>
 
@@ -480,6 +481,7 @@ footer { margin-top: 26px; }
         $("myaddr2").textContent = S.checkedAddress = j.address_checked || "";
         $("older").hidden = false;
       }
+      $("notice").hidden = !j.notice; $("notice").textContent = j.notice || "";
       $("plain").hidden = !j.plain_backup;
       $("plain").textContent = j.plain_backup ? "An unprotected copy of your wallet key is on this computer: " + j.plain_backup + ". Anyone who copies it can spend your coins without your passphrase. Quit and start Latens again: it checks that the copy is not needed and offers to delete it." : "";
       $("request").value = "Hi! Could you send some LTNS to my Latens address?\n\n" + S.address;
